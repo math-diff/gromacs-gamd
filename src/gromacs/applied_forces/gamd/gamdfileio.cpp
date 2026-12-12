@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "gromacs/math/units.h"
+#include "gromacs/math/utilities.h"
 #include "gromacs/utility/exceptions.h"
 #include "gromacs/utility/futil.h"
 #include "gromacs/utility/path.h"
@@ -91,7 +92,8 @@ void flushAndSyncGaMDFile(FILE* fp, const char* filename)
 //! Header of a new gamd-reweight.dat.
 const char* const c_reweightFileHeader =
         "# GaMD reweighting file\n"
-        "# All energy terms stored in units of kcal/mol\n"
+        "# Energies in kcal/mol; bias applied at this step (stages 3-5). For fixed-bias analysis "
+        "use stage 5 only.\n"
         "# reweight_nst,total_nstep,Unboosted-Potential-Energy,"
         "Unboosted-Dihedral-Energy,Total-Force-Weight,Dihedral-Force-Weight,"
         "Effective-Dihedral-Force-Weight,Boost-Energy-Potential,"
@@ -100,7 +102,8 @@ const char* const c_reweightFileHeader =
 //! Header of a new gamd-para.dat.
 const char* const c_parameterFileHeader =
         "# GaMD parameter history\n"
-        "# Energies are in kJ/mol; k0 is dimensionless; k is in (kJ/mol)^-1\n"
+        "# Energies in kJ/mol; k0 is dimensionless; k in (kJ/mol)^-1. Parameters after this step's "
+        "statistics update.\n"
         "# para_nst,total_nstep,stage,"
         "VmaxP,VminP,VavgP,SigmaVP,EP,k0P,kP,"
         "VmaxD,VminD,VavgD,SigmaVD,ED,k0D,kD\n";
@@ -460,6 +463,29 @@ bool validWindowStats(const GaMDWindowStatistics& statistics)
            && statistics.m2 >= 0.0;
 }
 
+//! 空窗或单个样本没有离差；窗口均值不可能超出所有已采样能量的范围。
+bool consistentTrainingWindow(const GaMDWindowStatistics& window, const GaMDEnergyStatistics& statistics)
+{
+    return (window.count > 1 || window.m2 == 0)
+           && (window.count == 0
+               || (window.mean >= statistics.minimum && window.mean <= statistics.maximum));
+}
+
+//! 用训练时的同一套公式核对保存值。退化窗口会保留原参数，不能用新极值反推旧偏置。
+bool consistentTrainedBias(const GaMDEnergyStatistics& statistics, int thresholdMode, double sigmaLimit)
+{
+    if (statistics.average < statistics.minimum || statistics.average > statistics.maximum)
+    {
+        return false;
+    }
+    auto expected = statistics;
+    calculateThresholdAndForceConstant(thresholdMode, sigmaLimit, compat::make_not_null(&expected));
+    constexpr double c_relativeTolerance = 1e-9;
+    return gmx_within_tol(statistics.threshold, expected.threshold, c_relativeTolerance)
+           && gmx_within_tol(statistics.k0, expected.k0, c_relativeTolerance)
+           && gmx_within_tol(statistics.forceConstant, expected.forceConstant, c_relativeTolerance);
+}
+
 // 先形成完整、已验证的快照，再选择文件和更新运行状态。
 /*! \internal \brief Complete candidate state validated before restoring a simulation. */
 struct GaMDRestartState
@@ -487,9 +513,9 @@ struct GaMDRestartState
 };
 
 /*! \internal \brief Parses and validates a candidate snapshot without changing live state. */
-std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
-                                                     bool         resumeAdaptiveRun,
-                                                     std::string* error)
+std::optional<GaMDRestartState> readGaMDRestartState(const char*            filename,
+                                                     std::optional<int64_t> adaptiveStep,
+                                                     std::string*           error)
 {
     error->clear();
     if (!fileExists(filename))
@@ -690,8 +716,12 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
         *error = "GaMD restart contains invalid or non-finite saved state.";
         return std::nullopt;
     }
+    const auto& parameters      = state.parameters;
+    const bool  usesPotential   = gaMDUsesPotentialBoost(parameters.boostType);
+    const bool  usesDihedral    = gaMDUsesDihedralBoost(parameters.boostType);
+    const bool  fixedProduction = state.productionRestart || savedStage == GaMDStage::Production;
     // 训练各段都按整窗对齐。准备段不采样，固定生产不再使用训练窗口。
-    if (resumeAdaptiveRun && !state.productionRestart && savedStage != GaMDStage::Production)
+    if (adaptiveStep && !fixedProduction)
     {
         int64_t expectedCount = 0;
         if (gaMDUpdatesStatistics(savedStage))
@@ -712,9 +742,8 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
             return std::nullopt;
         }
         // 在选择主文件或备份之前只检查实际参与训练的分量。
-        const int boostType = state.parameters.boostType;
-        if ((gaMDUsesPotentialBoost(boostType) && state.potentialWindow.count != expectedCount)
-            || (gaMDUsesDihedralBoost(boostType) && state.dihedralWindow.count != expectedCount))
+        if ((usesPotential && state.potentialWindow.count != expectedCount)
+            || (usesDihedral && state.dihedralWindow.count != expectedCount))
         {
             *error = formatString("GaMD restart window count mismatch at step %" PRId64
                                   ": expected %" PRId64 " samples per active boost, got P=%" PRId64
@@ -723,6 +752,58 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
                                   expectedCount,
                                   state.potentialWindow.count,
                                   state.dihedralWindow.count);
+            return std::nullopt;
+        }
+        if ((usesPotential && !consistentTrainingWindow(state.potentialWindow, state.potentialStatistics))
+            || (usesDihedral && !consistentTrainingWindow(state.dihedralWindow, state.dihedralStatistics)))
+        {
+            *error = "GaMD training window has an inconsistent mean or M2.";
+            return std::nullopt;
+        }
+
+        // 同步重放才使用步首参数。整窗结算可能刚学到首个偏置，不能要求步首和步末相等。
+        if (hasReplayBias && state.savedStep == *adaptiveStep && savedStage == GaMDStage::BoostStatistics)
+        {
+            const bool missingPotential =
+                    usesPotential && bias.kP == 0
+                    && (bias.thresholdP != 0
+                        || (expectedCount != 0 && state.potentialStatistics.forceConstant > 0));
+            const bool missingDihedral =
+                    usesDihedral && bias.kD == 0
+                    && (bias.thresholdD != 0
+                        || (expectedCount != 0 && state.dihedralStatistics.forceConstant > 0));
+            if (missingPotential || missingDihedral)
+            {
+                *error = "GaMD replay_bias is missing a trained force constant.";
+                return std::nullopt;
+            }
+        }
+    }
+
+    // ntcmd 当步只有 v4 已经完成训练结算。旧版步首的零参数仍要留给这一轮求力。
+    const bool hasTrainedBias = fixedProduction || state.savedStep > parameters.conventionalEnd
+                                || (hasReplayBias && state.savedStep == parameters.conventionalEnd)
+                                || (!adaptiveStep && !state.hasProductionRestart);
+    if (hasTrainedBias)
+    {
+        // 先排除无法用于生产的快照，再选主备文件，避免修复文本后才发现偏置不可用。
+        if ((!adaptiveStep || parameters.stageAt(*adaptiveStep) == GaMDStage::Production)
+            && ((usesPotential && state.potentialStatistics.forceConstant <= 0)
+                || (usesDihedral && state.dihedralStatistics.forceConstant <= 0)))
+        {
+            *error = "GaMD production requires a positive trained force constant for each enabled "
+                     "boost.";
+            return std::nullopt;
+        }
+        if ((usesPotential
+             && !consistentTrainedBias(
+                     state.potentialStatistics, parameters.potentialMode, parameters.potentialSigmaLimit))
+            || (usesDihedral
+                && !consistentTrainedBias(
+                        state.dihedralStatistics, parameters.dihedralMode, parameters.dihedralSigmaLimit)))
+        {
+            *error =
+                    "GaMD trained threshold or force constant disagrees with the saved statistics.";
             return std::nullopt;
         }
     }
@@ -768,13 +849,17 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
 
     const char* restartFilename = "gamd-restart.dat";
     std::string currentError;
-    const bool  resumeAdaptiveRun = fromCheckpoint && !explicitProductionRestart;
-    auto        state = readGaMDRestartState(restartFilename, resumeAdaptiveRun, &currentError);
+    std::optional<int64_t> adaptiveStep;
+    if (fromCheckpoint && !explicitProductionRestart)
+    {
+        adaptiveStep = step;
+    }
+    auto state = readGaMDRestartState(restartFilename, adaptiveStep, &currentError);
     if (fromCheckpoint && (!state || state->savedStep != step))
     {
         // 先选与原生检查点完全匹配的文件，再考虑已结算的前一步。
         std::string previousError;
-        auto previous = readGaMDRestartState("gamd-restart-prev.dat", resumeAdaptiveRun, &previousError);
+        auto previous = readGaMDRestartState("gamd-restart-prev.dat", adaptiveStep, &previousError);
         if (previous
             && (previous->savedStep == step
                 || (!canContinueAfter(state, step) && canContinueAfter(previous, step))))
@@ -812,13 +897,18 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
 
     const GaMDRestartState& savedState      = *state;
     const GaMDParameters&   savedParameters = savedState.parameters;
-    const bool              physicsParamsMismatch =
-            (savedParameters.boostType != parameters_.boostType
-             || savedParameters.thresholdMode != parameters_.thresholdMode
-             || savedParameters.potentialMode != parameters_.potentialMode
-             || savedParameters.dihedralMode != parameters_.dihedralMode
-             || std::abs(savedParameters.potentialSigmaLimit - parameters_.potentialSigmaLimit) > 1e-9
-             || std::abs(savedParameters.dihedralSigmaLimit - parameters_.dihedralSigmaLimit) > 1e-9);
+    // 和 gamd.in 的必填规则一致，未启用分量的默认值不会改变轨迹。
+    const bool potentialMismatch =
+            gaMDUsesPotentialBoost(parameters_.boostType)
+            && (savedParameters.potentialMode != parameters_.potentialMode
+                || std::abs(savedParameters.potentialSigmaLimit - parameters_.potentialSigmaLimit) > 1e-9);
+    const bool dihedralMismatch =
+            gaMDUsesDihedralBoost(parameters_.boostType)
+            && (savedParameters.dihedralMode != parameters_.dihedralMode
+                || std::abs(savedParameters.dihedralSigmaLimit - parameters_.dihedralSigmaLimit) > 1e-9);
+    const bool physicsParamsMismatch = savedParameters.boostType != parameters_.boostType
+                                       || savedParameters.thresholdMode != parameters_.thresholdMode
+                                       || potentialMismatch || dihedralMismatch;
     const bool stageParamsMismatch =
             (savedParameters.conventionalPrepEnd != parameters_.conventionalPrepEnd
              || savedParameters.conventionalEnd != parameters_.conventionalEnd

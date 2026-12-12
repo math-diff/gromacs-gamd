@@ -192,13 +192,16 @@ not use deferred energy output or CUDA Graph replay. Leave
 | `2` | Dihedral boost |
 | `3` | Dual boost: total potential plus dihedral |
 
-`iE`, `iEP`, and `iED` must each be `1` or `2`. `iEP` and `iED` select the
-potential and dihedral threshold formulations; the examples retain `iE = 1`
-for input and restart compatibility.
+Keep `igamd` and the legacy `iE` setting unchanged across a restart.
+For each enabled boost, supply the same threshold policy and sigma limit
+used for training. The policy is `1` (lower bound) or `2` (try the upper
+bound). Sigma limits are in kcal/mol and are converted to kJ/mol internally.
 
-`sigma0P` and `sigma0D` are entered in kcal/mol. They are converted internally
-to kJ/mol. `sigma0P` is required for modes 1 and 3; `sigma0D` is required for
-modes 2 and 3.
+- `igamd 1`: supply `iEP` and `sigma0P`. You may omit `iED` and `sigma0D`.
+- `igamd 2`: supply `iED` and `sigma0D`. You may omit `iEP` and `sigma0P`.
+- `igamd 3`: supply both pairs.
+
+`iE` must be `1` or `2`; it does not override `iEP` or `iED`.
 
 ### Adaptive stages
 
@@ -281,8 +284,26 @@ The GPU path stages data for thermostat sampling and center-of-mass removal
 at their configured intervals, independently of `nstlog` and `nstenergy`.
 Changing the output frequency does not change when these operations run.
 Coordinate and velocity output waits for the corresponding GPU update,
-even when energy reporting is deferred. Match trajectory frames to
-`gamd-reweight.dat` by step number, using steps present in both files.
+even when energy reporting is deferred.
+
+## Select frames for fixed-bias reweighting
+
+1. **Select stage 5 first.** `gamd-reweight.dat` includes training records
+   from stages 3 and 4. In a continuous `irest_gamd 0` run, keep steps
+   strictly greater than `ntcmd + nteb`. For example, if training ends at
+   step 30, step 31 is the first production step. With `irest_gamd 1`,
+   production begins at the actual switch step or the start of the new
+   segment. Earlier training rows can still be present after a switch.
+2. **Match the MD step**, not the row number. Use only steps present in
+   both the trajectory and column 2 of `gamd-reweight.dat`. For dual boost,
+   add columns 8 and 9 to obtain the total applied bias in kcal/mol.
+3. **Use `gamd-para.dat` to inspect training.** Its stage is column 3,
+   its energies are in kJ/mol, and its parameters include the update at
+   the end of that step. For example, step 30 uses the bias from before
+   its update; the new parameters apply at step 31. If `para_nst` exceeds
+   one, the previous row need not describe the previous step. Read the
+   actual applied bias from `gamd-reweight.dat` instead of reconstructing
+   it from the parameter history.
 
 ## Restart and continuation
 
@@ -319,9 +340,15 @@ Keep the final newline on every restart field. An incomplete numeric field
 invalidates that candidate even if its remaining digits parse as a number.
 Version 1 lacks partial-window statistics. During a statistics stage, resume
 v1 training at the first sample of a window or use a newer, matching snapshot.
-When resuming training, a window count inconsistent with the saved step
-invalidates that snapshot. Keep the matching backup rather than editing the
-count: the window mean and variance depend on the missing samples.
+When resuming training, the window count must agree with the saved step,
+the mean of a nonempty window must lie within the observed energy range,
+and the sum of squared deviations (M2) must be zero for zero or one sample.
+The reader also checks the force constants used for same-step replay and
+checks trained thresholds and constants against the saved statistics when
+they determine the bias. If a snapshot fails validation, checkpoint recovery
+tries a compatible backup before changing either text file. If none is
+available, restore a matching checkpoint and snapshot rather than editing
+individual numbers.
 
 All reweighting values must be finite. In `gamd-para.dat`, NaN is valid only
 in the columns of a disabled boost. A damaged checkpoint row can be regenerated;
@@ -365,8 +392,8 @@ sigma0P 6.0
 sigma0D 6.0
 ```
 
-The boost mode, threshold formulations, and sigma values must match the restart
-state. Do not copy old `gamd-reweight.dat` or `gamd-para.dat` into a new
+Follow the [boost-mode matching rules](#boost-modes) above. Do not copy old
+`gamd-reweight.dat` or `gamd-para.dat` into a new
 production directory unless they belong to the same checkpoint continuation.
 
 For an adaptive run ending exactly at `ntcmd + nteb`, use the version-4
@@ -394,8 +421,8 @@ when moving or archiving a running simulation.
 
 | File | Contents |
 | --- | --- |
-| `gamd-reweight.dat` | Stepwise unboosted energies, force weights, and boost energies; energy columns are in kcal/mol |
-| `gamd-para.dat` | GaMD stage and parameter history; energy columns are in kJ/mol |
+| `gamd-reweight.dat` | Unboosted energies and the weights and biases applied at that step (stages 3–5); energies in kcal/mol |
+| `gamd-para.dat` | Stage and parameters after that step's statistics update; energies in kJ/mol |
 | `gamd-restart.dat` | Restartable GaMD statistics and trained parameters |
 | `gamd-restart-prev.dat` | Previous restart commit for interruption recovery |
 | `gamd.log`, `gamd.edr`, `gamd.xtc`, `gamd.cpt`, etc. | Standard GROMACS output selected by `-deffnm gamd` |

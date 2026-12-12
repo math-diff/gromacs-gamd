@@ -195,8 +195,15 @@ sample. A transfer to production keeps the earlier history but regenerates
 the checkpoint step only after the new weights pass validation. The v1
 reader cannot recover a partial adaptive window: for a step-start snapshot
 the number of prior samples in the current window is (step - 1) modulo ntave.
-For v4, the count is step modulo ntave. Validate each enabled training
-window before choosing a restart candidate. During text recovery, accept
+For v4, the count is step modulo ntave. Check the mean of every active,
+nonempty training window against its sampled range. M2 is zero for zero
+or one sample. Only a same-step adaptive replay consumes the pre-update
+bias: a window boundary can legitimately initialize a previously zero
+constant. Validate trained thresholds and constants on a copy with
+``calculateThresholdAndForceConstant`` before candidate selection. Retain
+the saved values for degenerate windows. Match the threshold policy and
+sigma limit only for enabled components, in both continuation modes.
+During text recovery, accept
 NaN only in the parameter blocks of disabled boosts.
 Once a stage export moves the latest checkpoint to the previous slot,
 further exports replace only the current file. Loading the previous slot

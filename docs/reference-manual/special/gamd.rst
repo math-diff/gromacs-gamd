@@ -134,18 +134,39 @@ The legacy ``debug`` key must be 0 or 1. It is only echoed in the logged
 parameter summary and enables no diagnostics; those use the environment
 variables described below.
 ``sigma0P`` and ``sigma0D`` are provided in kcal/mol and converted to kJ/mol.
-``gamd-para.dat`` uses kJ/mol; ``gamd-reweight.dat`` uses kcal/mol. The two boost
-columns are separate contributions and must be combined when a total bias is
-needed for reweighting.
+On continuation or transfer to production, match ``igamd``, the legacy ``iE``
+and the settings of each active boost: ``iEP`` and ``sigma0P`` in modes 1 and 3,
+``iED`` and ``sigma0D`` in modes 2 and 3. Settings of an inactive boost can be
+omitted even when the training input specified non-default values.
+
+For fixed-bias reweighting, select stage 5 before matching frames by MD
+step (column 2). In an uninterrupted adaptive run this means
+``step > ntcmd + nteb``. With ``irest_gamd=1``, start at the actual switch to
+production, including the replayed step when switching at a checkpoint.
+Earlier rows can belong to training. Use only steps present in both the
+trajectory and ``gamd-reweight.dat``. This file reports the bias applied
+at that step in kcal/mol from stage 3 onward. For dual boost, sum the
+two bias columns (8 and 9).
+
+``gamd-para.dat`` records the stage (column 3) and the parameters **after**
+the step's statistics update. Its energies are in kJ/mol. During training
+those parameters can differ from the ones used to compute the same step's
+forces. With sparse parameter output the preceding row can also be several
+steps old.
 
 The reader accepts versions 1--4. A version-1 snapshot lacks partial-window
 statistics. Within a statistics stage it can resume training only on the
 first sample of a window. When resuming training, each active window must
 contain ``(saved_step - 1) % ntave`` samples for a step-start snapshot (v1--v3)
 or ``saved_step % ntave`` samples for a completed step (v4). The preparation
-stages have empty windows. Fixed-parameter production does not resume a
-training window. Each restart data line needs a terminating newline so a
-truncated force constant cannot be accepted as a shorter number.
+stages have empty windows. A nonempty window mean must be within the
+sampled range. Its sum of squared deviations must be zero for zero or one
+sample. Fixed-parameter production does not resume a training window.
+The reader checks each trained threshold, ``k0`` and ``k`` using the same
+threshold policy as training, including the upper-bound fallback. A
+degenerate window retains the earlier bias. Each restart data line needs
+a terminating newline so a truncated force constant cannot be accepted as
+a shorter number.
 
 Production and preparation snapshots still
 use version 3. Statistics stages write version 4: the statistics include the

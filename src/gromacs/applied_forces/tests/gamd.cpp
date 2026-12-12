@@ -749,6 +749,125 @@ TEST_F(GaMDTest, TrainingWindowCountDependsOnSnapshotTiming)
     EXPECT_DOUBLE_EQ(bias.thresholdD, 3);
 }
 
+TEST_F(GaMDTest, RejectsInconsistentProductionBiasBeforeRepairingText)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    GaMDDiagnostics        diagnostics;
+    // 故障只在一个数字上，文件格式、步号和其余字段均正确。
+    const std::string futureRow = "1 11 0 0 1 1 1 0 0\n";
+    std::ofstream("gamd-reweight.dat") << futureRow;
+    for (const auto* invalid : { "9 1 0.1", "10 0.5 0.1", "10 1 0.01", "10 1 0" })
+    {
+        std::string restart = c_validGaMDRestart;
+        restart.replace(restart.find("10 1 0.1"), std::string("10 1 0.1").size(), invalid);
+        writeGaMDProductionInput(restart);
+        GaMDRuntime runtime(diagnostics);
+        EXPECT_THROW_GMX(runtime.prepareStep(10, false, true), InconsistentInputError);
+        EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-reweight.dat")), futureRow);
+    }
+
+    // 只有确认备份可用后，才按检查点清理后续行。
+    std::ofstream("gamd-restart-prev.dat") << c_validGaMDRestart;
+    EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(10, false, true).bias.kP, 0.1);
+    EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 0);
+}
+
+TEST_F(GaMDTest, RestoresUpperFallbackAndRetainedBias)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    GaMDDiagnostics        diagnostics;
+    std::ofstream("gamd.in") << "igamd 1\nirest_gamd 1\niE 1\niEP 2\nreweight_nst 1\nsigma0P 6\n";
+    const std::string header =
+            "version 3\nsaved_step 10\nproduction_restart 1\nparams 1 1 2 1 0 2 0 2 2 1 25.104 "
+            "25.104\n"
+            "windowP 0 0 0\nwindowD 0 0 0\nstatD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+    // 上界 k0=0.5，阈值大于最大值。标准差变小后，合法结果改为下界。
+    std::ofstream("gamd-restart.dat") << header << "statP 100 0 50 33.472 0 8 200 0.5 0.005\n";
+    GaMDRuntime upper(diagnostics);
+    EXPECT_DOUBLE_EQ(upper.prepareStep(0, false).bias.thresholdP, 200);
+    std::ofstream("gamd-restart.dat") << header << "statP 100 0 50 20 0 8 100 1 0.01\n";
+    GaMDRuntime fallback(diagnostics);
+    EXPECT_DOUBLE_EQ(fallback.prepareStep(0, false).bias.kP, 0.01);
+
+    // 新窗口的能量全相同，即使最大值变化也要保留先前的参数。
+    std::ofstream("gamd-restart.dat") << header << "statP 110 0 110 0 0 10 100 1 0.01\n";
+    GaMDRuntime retained(diagnostics);
+    EXPECT_DOUBLE_EQ(retained.prepareStep(0, false).bias.thresholdP, 100);
+}
+
+TEST_F(GaMDTest, ChecksWindowMomentsAndReplayOnlyWhenUsed)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    std::ofstream("gamd.in") << "igamd 2\niE 1\niED 1\nreweight_nst 1\nsigma0D 6\n"
+                             << "ntcmdprep 0\nntcmd 4\nntebprep 0\nnteb 4\nntave 4\n";
+    const std::string header =
+            "version 4\nproduction_restart 0\nparams 2 1 1 1 0 4 0 4 4 1 25.104 25.104\n"
+            "windowP 0 0 0\nstatP -1e99 1e99 0 0.001 0 0 0 0 0\n";
+    GaMDDiagnostics diagnostics;
+    // 各窗口的样本数与步号相符，只有均值、M2 或步首力常数不合理。
+    struct WindowCase
+    {
+        int         step;
+        const char* fields;
+    };
+    const WindowCase invalidWindows[] = { { 4, "windowD 0 0 1\nreplay_bias 0 0 0 0\n" },
+                                          { 5, "windowD 1 3 1\nreplay_bias 0 0 10 0.1\n" },
+                                          { 6, "windowD 2 12 2\nreplay_bias 0 0 10 0.1\n" },
+                                          { 6, "windowD 2 -2 2\nreplay_bias 0 0 10 0.1\n" },
+                                          { 6, "windowD 2 5 2\nreplay_bias 0 0 10 0\n" },
+                                          { 6, "windowD 2 5 2\nreplay_bias 0 0 0 0\n" } };
+    for (const auto& [step, fields] : invalidWindows)
+    {
+        SCOPED_TRACE(fields);
+        std::ofstream("gamd-restart.dat") << header << "saved_step " << step << "\n"
+                                          << fields << "statD 10 0 5 2 0 " << step << " 10 1 0.1\n";
+        GaMDRuntime runtime(diagnostics);
+        EXPECT_THROW_GMX(runtime.prepareStep(step, false, true), InconsistentInputError);
+    }
+
+    // 下一步不再重放第六步；窗口边界也可能刚刚首次学到非零偏置。
+    std::ofstream("gamd-restart.dat") << header << "saved_step 6\nwindowD 2 5 2\n"
+                                      << "replay_bias 0 0 0 0\nstatD 10 0 5 2 0 6 10 1 0.1\n";
+    GaMDRuntime next(diagnostics);
+    EXPECT_DOUBLE_EQ(next.prepareStep(7, false, true).bias.kD, 0.1);
+    std::ofstream("gamd-restart.dat") << header << "saved_step 8\nwindowD 0 0 0\n"
+                                      << "replay_bias 0 0 0 0\nstatD 10 0 5 2 0 8 10 1 0.1\n";
+    GaMDRuntime boundary(diagnostics);
+    EXPECT_DOUBLE_EQ(boundary.prepareStep(8, false, true).bias.kD, 0);
+    EXPECT_DOUBLE_EQ(boundary.prepareStep(9, false).bias.kD, 0.1);
+}
+
+TEST_F(GaMDTest, OnlyEnabledThresholdAndSigmaMustMatch)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    GaMDDiagnostics        diagnostics;
+    std::string            restart  = c_validGaMDRestart;
+    const std::string      original = "params 1 1 1 1 10 20 10 20 10 50 25.104 25.104";
+    restart.replace(restart.find(original),
+                    original.size(),
+                    "params 1 1 1 2 10 20 10 20 10 50 25.104 16.736");
+    writeGaMDProductionInput(restart);
+    GaMDRuntime single(diagnostics);
+    EXPECT_DOUBLE_EQ(single.prepareStep(0, false).bias.kP, 0.1);
+
+    // 未使用的二面角选项可以省略，但启用的总势能模式或标准差变化必须报错。
+    for (const auto* activeSettings : { "iEP 2\nsigma0P 6\n", "iEP 1\nsigma0P 4\n" })
+    {
+        std::ofstream("gamd.in") << "igamd 1\nirest_gamd 1\niE 1\nreweight_nst 1\n"
+                                 << activeSettings;
+        GaMDRuntime changed(diagnostics);
+        EXPECT_THROW_GMX(changed.prepareStep(0, false), InconsistentInputError);
+    }
+}
+
 TEST_F(GaMDTest, VersionOneTrainingCanOnlyResumeWithAnEmptyWindow)
 {
     TestFileManager        fileManager;
