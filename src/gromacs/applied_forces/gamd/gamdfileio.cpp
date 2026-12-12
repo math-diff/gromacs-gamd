@@ -134,19 +134,24 @@ FILE* openGaMDTextOutput(FilePtr* file, const char* filename, const char* header
 bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* step)
 {
     const std::vector<std::string> tokens = splitString(line);
-    if (static_cast<int>(tokens.size()) != expectedColumns)
+    if (tokens.size() < 2)
     {
         return false;
     }
 
     try
     {
+        // 即使后面的列丢失，也要先弄清这是过去的样本还是可以重算的本步。
+        *step = int64FromString(tokens[1].c_str());
+        if (static_cast<int>(tokens.size()) != expectedColumns)
+        {
+            return false;
+        }
         for (const std::string& value : tokens)
         {
             // NaN 占位列也符合旧输出协议，doubleFromString 会保留它们。
             doubleFromString(value.c_str());
         }
-        *step = int64FromString(tokens[1].c_str());
     }
     catch (const InvalidInputError&)
     {
@@ -178,6 +183,7 @@ bool reconcileGaMDTextFile(const char*     filename,
     std::vector<std::string>       headers;
     std::set<std::string>          seenHeaders;
     std::map<int64_t, std::string> rowsByStep;
+    std::set<int64_t>              incompletePastSteps;
     int64_t                        malformedRows = 0;
     int64_t                        futureRows    = 0;
     int64_t                        duplicateRows = 0;
@@ -205,8 +211,12 @@ bool reconcileGaMDTextFile(const char*     filename,
         }
 
         int64_t rowStep = -1;
-        if (!parseGaMDTextRow(line, expectedColumns, &rowStep))
+        if (!parseGaMDTextRow(line, expectedColumns, &rowStep) || !terminated)
         {
+            if (rowStep >= 0 && rowStep < replayStep)
+            {
+                incompletePastSteps.insert(rowStep);
+            }
             malformedRows++;
             continue;
         }
@@ -215,28 +225,27 @@ bool reconcileGaMDTextFile(const char*     filename,
             futureRows++;
             continue;
         }
-        if (!terminated)
-        {
-            // 本步可由重放重新生成；以前的样本无法重算，保留原文件并要求恢复。
-            if (rowStep < replayStep && rowsByStep.count(rowStep) == 0)
-            {
-                GMX_THROW(InconsistentInputError(
-                        formatString("Incomplete GaMD row in %s at step %" PRId64
-                                     " predates checkpoint step %" PRId64
-                                     ". Restore the intact file before continuing.",
-                                     filename,
-                                     rowStep,
-                                     replayStep)));
-            }
-            malformedRows++;
-            continue;
-        }
         if (!rowsByStep.emplace(rowStep, line).second)
         {
             duplicateRows++;
         }
     }
     input.close();
+
+    // 完整副本也可能在残行后面。读完后仍缺少旧样本，就保留原文件并要求恢复。
+    for (const int64_t pastStep : incompletePastSteps)
+    {
+        if (rowsByStep.count(pastStep) == 0)
+        {
+            GMX_THROW(InconsistentInputError(
+                    formatString("Incomplete GaMD row in %s at step %" PRId64
+                                 " predates checkpoint step %" PRId64
+                                 ". Restore the intact file before continuing.",
+                                 filename,
+                                 pastStep,
+                                 replayStep)));
+        }
+    }
 
     const std::string tmpName = std::string(filename) + ".reconcile.tmp";
     FilePtr           outputFile(std::fopen(tmpName.c_str(), "w"));
@@ -273,7 +282,7 @@ bool reconcileGaMDTextFile(const char*     filename,
                                      "malformed/partial, %" PRId64 " post-checkpoint, and %" PRId64
                                      " duplicate rows.\n",
                                      filename,
-                                     savedStep,
+                                     replayStep,
                                      malformedRows,
                                      futureRows,
                                      duplicateRows);
@@ -459,7 +468,9 @@ struct GaMDRestartState
 };
 
 /*! \internal \brief Parses and validates a candidate snapshot without changing live state. */
-std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::string* error)
+std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
+                                                     bool         resumeAdaptiveRun,
+                                                     std::string* error)
 {
     error->clear();
     if (!fileExists(filename))
@@ -485,6 +496,12 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
             const std::string& field = columns[0];
             const std::string  location =
                     std::string(filename) + ":" + std::to_string(lineNumber) + ": ";
+            // 写入器总会结束这一行。缺少换行时，合法的数字前缀也可能是被截短的力常数。
+            if (line.back() != '\n')
+            {
+                *error = location + "Incomplete GaMD restart line for '" + field + "'.";
+                return std::nullopt;
+            }
             if (!fields.insert(field).second)
             {
                 *error = location + "Duplicate GaMD restart field '" + field + "'.";
@@ -654,6 +671,15 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
         *error = "GaMD restart contains invalid or non-finite saved state.";
         return std::nullopt;
     }
+    // v1 保存步首状态但不含窗口。统计段按整窗对齐，只有第一步不需要此前的样本。
+    if (resumeAdaptiveRun && state.version == 1 && !state.productionRestart
+        && gaMDUpdatesStatistics(state.parameters.stageAt(state.savedStep))
+        && (state.savedStep - 1) % state.parameters.averagingWindow != 0)
+    {
+        *error = "GaMD restart version 1 lacks the partial statistics window. "
+                 "Resume at the first sample of a window or use a snapshot with window statistics.";
+        return std::nullopt;
+    }
     return state;
 }
 
@@ -696,12 +722,13 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
 
     const char* restartFilename = "gamd-restart.dat";
     std::string currentError;
-    auto        state = readGaMDRestartState(restartFilename, &currentError);
+    const bool  resumeAdaptiveRun = fromCheckpoint && !explicitProductionRestart;
+    auto        state = readGaMDRestartState(restartFilename, resumeAdaptiveRun, &currentError);
     if (fromCheckpoint && (!state || state->savedStep != step))
     {
         // 先选与原生检查点完全匹配的文件，再考虑已结算的前一步。
         std::string previousError;
-        auto        previous = readGaMDRestartState("gamd-restart-prev.dat", &previousError);
+        auto previous = readGaMDRestartState("gamd-restart-prev.dat", resumeAdaptiveRun, &previousError);
         if (previous
             && (previous->savedStep == step
                 || (!canContinueAfter(state, step) && canContinueAfter(previous, step))))
@@ -817,6 +844,10 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
                     "matching checkpoint with irest_gamd=0 before transferring parameters."));
         }
 
+        // 同步号从训练改为生产时，求力参数可能已经更新。先让新权重通过检查，再替换旧行。
+        replaceTrainingRows_ = fromCheckpoint && !restartFileIsProductionRestart
+                               && savedParameters.stageAt(step) != GaMDStage::Production;
+
         // In irest_gamd mode the stage-control counters can be omitted from
         // gamd.in. Keep the values from the restart file for provenance/output.
         parameters_.conventionalPrepEnd = savedParameters.conventionalPrepEnd;
@@ -903,17 +934,22 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
                         step);
     }
 
-    // 两种续跑都要分别确认文本末行；一份文件完整不代表另一份也完整。
-    if (fromCheckpoint)
+    if (fromCheckpoint && !replaceTrainingRows_)
     {
-        if (reconcileGaMDTextFile("gamd-reweight.dat", 9, savedState.savedStep, step, diagnostics_.logger()))
-        {
-            retainedReweightStep_ = savedState.savedStep;
-        }
-        if (reconcileGaMDTextFile("gamd-para.dat", 17, savedState.savedStep, step, diagnostics_.logger()))
-        {
-            retainedParameterStep_ = savedState.savedStep;
-        }
+        reconcileTextOutput(savedState.savedStep, step);
+    }
+}
+
+void GaMDRuntime::reconcileTextOutput(int64_t throughStep, int64_t replayStep)
+{
+    // 一份文件完整不代表另一份也完整，必须分别判断是否需要补写。
+    if (reconcileGaMDTextFile("gamd-reweight.dat", 9, throughStep, replayStep, diagnostics_.logger()))
+    {
+        retainedReweightStep_ = throughStep;
+    }
+    if (reconcileGaMDTextFile("gamd-para.dat", 17, throughStep, replayStep, diagnostics_.logger()))
+    {
+        retainedParameterStep_ = throughStep;
     }
 }
 

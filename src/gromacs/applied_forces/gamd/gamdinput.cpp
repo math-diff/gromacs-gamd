@@ -274,6 +274,13 @@ void GaMDRuntime::loadParameters()
 
     const bool usesPotentialBoost = gaMDUsesPotentialBoost(parameters_.boostType);
     const bool usesDihedralBoost  = gaMDUsesDihedralBoost(parameters_.boostType);
+    // 外加电场只贡献力而不贡献势能；把它连同总力一起缩放会改变用户指定的场强。
+    if (usesPotentialBoost && electricFieldActive_)
+    {
+        GMX_THROW(InconsistentInputError(
+                "GaMD total-potential boost (igamd=1 or 3) does not support an external electric "
+                "field. Disable the field or use dihedral-only GaMD (igamd=2)."));
+    }
     // 上面已拒绝非有限值，这里只需检查是否为正。
     if (usesPotentialBoost)
     {

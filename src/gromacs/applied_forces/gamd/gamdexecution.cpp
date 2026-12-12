@@ -381,6 +381,7 @@ GaMDExecutionMode selectGaMDExecutionMode(const t_inputrec& inputrec,
                                           bool              havePpDomainDecomposition,
                                           bool              haveDDAtomOrdering,
                                           bool              haveSeparatePmeRank,
+                                          bool              useReplicaExchange,
                                           bool              doRerun)
 {
     // 只有 TPR 里的 gamd 开关能启用 GaMD。
@@ -409,6 +410,13 @@ GaMDExecutionMode selectGaMDExecutionMode(const t_inputrec& inputrec,
     if (doRerun)
     {
         GMX_THROW(InconsistentInputError("GaMD does not support mdrun -rerun."));
+    }
+    // 温度交换默认各副本使用相同的势函数。不同的训练参数还需要交换构象后的交叉能量。
+    if (useReplicaExchange)
+    {
+        GMX_THROW(InconsistentInputError(
+                "GaMD does not support replica exchange: cross-replica boost energies are not "
+                "computed. Run independent replicas without -replex."));
     }
     // 目前只计算当前态的偏置，没有为自由能导数和其他 lambda 态计算对应的偏置。
     if (inputrec.efep != FreeEnergyPerturbationType::No)

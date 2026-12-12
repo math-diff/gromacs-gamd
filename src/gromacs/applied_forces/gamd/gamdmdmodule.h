@@ -93,6 +93,8 @@ public:
     IMDOutputProvider* outputProvider() override;
     //! Leaves force-provider registration empty; correction uses the MD bridge.
     void initForceProviders(ForceProviders* forceProviders) override;
+    //! Reports whether the electric-field module registered a non-conservative force.
+    void setElectricFieldActive(bool active);
     //! Subscribes to the simulation logger notification.
     void subscribeToSimulationSetupNotifications(MDModulesNotifiers* notifiers) override;
     //! Requires no preprocessing callbacks for the legacy input.

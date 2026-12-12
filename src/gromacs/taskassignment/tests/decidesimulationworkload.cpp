@@ -180,6 +180,36 @@ TEST(DecideSimulationWorkloadTest, CpuUpdateGaMDUsesReferenceModeWithoutMdGpuGra
     EXPECT_FALSE(gamdWork.useMdGpuGraph);
 }
 
+TEST(DecideSimulationWorkloadTest, GaMDRejectsReplicaExchangeBeforeDynamics)
+{
+    const MDLogger                logger;
+    const DevelopmentFeatureFlags flags;
+    t_inputrec                    inputrec;
+    inputrec.bDoGaMD       = true;
+    inputrec.nstcalcenergy = 1;
+
+    // 从真实的工作负载入口传入交换请求，不能只在选择器单测里检查这个开关。
+    const bool useReplicaExchange = true;
+    EXPECT_THROW(createSimulationWorkload(logger,
+                                          inputrec,
+                                          useReplicaExchange,
+                                          false,
+                                          false,
+                                          flags,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          PmeRunMode::None,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false),
+                 InconsistentInputError);
+}
+
 #if GMX_GPU_CUDA
 TEST(DecideSimulationWorkloadTest, GpuUpdateGaMDRejectsCpuBonded)
 {

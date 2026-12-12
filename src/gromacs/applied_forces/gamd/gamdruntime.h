@@ -128,6 +128,8 @@ public:
     //! Disables assignment of owned runtime state and files.
     GaMDRuntime& operator=(const GaMDRuntime&) = delete;
 
+    //! Supplies the field status before loading the boost type from gamd.in.
+    void setElectricFieldActive(bool active) { electricFieldActive_ = active; }
     //! Loads validated input and prepares one step; throws on invalid input or I/O.
     const GaMDStepPlan& prepareStep(int64_t step, bool pressureCouplingThisStep, bool fromCheckpoint = false);
     //! Returns the result from current-step host accounting.
@@ -163,6 +165,9 @@ private:
     //! Selects a valid matching restart snapshot before restoring state.
     void loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint);
 
+    //! Keeps complete rows through the last step whose original bias still applies.
+    void reconcileTextOutput(int64_t throughStep, int64_t replayStep);
+
     //! Writes one eligible parameter row in the legacy units and order.
     void writeParameterLine(int64_t step, bool flushOutput);
     //! Writes one eligible bias record with energies converted to kcal/mol.
@@ -183,6 +188,7 @@ private:
 
     GaMDDiagnostics&     diagnostics_;
     GaMDParameters       parameters_;
+    bool                 electricFieldActive_ = false;
     bool                 parametersLoaded_ = false;
     GaMDEnergyStatistics potentialStatistics_;
     GaMDEnergyStatistics dihedralStatistics_;
@@ -195,6 +201,8 @@ private:
 
     //! The matching native checkpoint is in the previous file, not the latest stage export.
     bool    preservePreviousRestart_         = false;
+    //! A production transfer must regenerate the training checkpoint row with its new bias.
+    bool replaceTrainingRows_ = false;
     //! A matching adaptive snapshot already includes this step in its statistics.
     int64_t replayStep_                      = -1;
     bool    checkpointingThisStep_           = false;

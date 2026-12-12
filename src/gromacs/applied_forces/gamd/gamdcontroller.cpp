@@ -374,6 +374,12 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
 
     wallcycle_stop(wallCycle, WallCycleCounter::GaMDFinalize);
     wallcycle_start(wallCycle, WallCycleCounter::GaMDOutput);
+    if (replaceTrainingRows_)
+    {
+        // 只保留前一步及更早的记录；本步由原来的输出流程按生产参数写一次。
+        reconcileTextOutput(step - 1, step);
+        replaceTrainingRows_ = false;
+    }
     // 强制诊断已关闭缓冲输出，所以每一步都在这里即时写出。
     if (!bufferedProductionOutputEnabled() || stepPlan_.bias.stage != GaMDStage::Production)
     {

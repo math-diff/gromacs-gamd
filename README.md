@@ -315,6 +315,16 @@ GaMD snapshot even with `-noappend`. An exact saved step takes precedence
 over an older candidate. A legacy training snapshot saved before accounting
 for a sample must replay that very step. If only an incomplete earlier row
 survives, restore the intact text file rather than guessing its missing digits.
+Keep the final newline on every restart field. An incomplete numeric field
+invalidates that candidate even if its remaining digits parse as a number.
+Version 1 lacks partial-window statistics. During a statistics stage, resume
+v1 training at the first sample of a window or use a newer, matching snapshot.
+
+For an ordinary checkpoint continuation, keep the original `irest_gamd` setting.
+If you explicitly switch a training checkpoint to production with
+`irest_gamd 1`, the engine checks the new production weights before replacing
+the training rows at that step. Earlier complete rows are retained. The new
+parameter and reweight rows follow the production output intervals.
 
 For GPU-resident continuation, the engine can recover a stale half-step
 kinetic energy from checkpoint velocities. If the preceding step removed
@@ -395,6 +405,11 @@ The GaMD-specific filenames are fixed and are not renamed by `-deffnm`.
 - Corrected force trajectory output is unavailable, so `nstfout` must be zero.
 - GPU update supports isotropic and semiisotropic C-rescale for NPT.
 - Shell relaxation and flexible constraints are not supported with GaMD.
+- Run replicas independently, without `-replex`. Replica exchange needs
+  cross-replica energies when the bias parameters differ.
+- With an applied electric field, use only dihedral GaMD (`igamd 2`) or
+  disable GaMD. Total and dual boosts would also scale the external force
+  even though it contributes no potential to the boost calculation.
 - Set `free-energy = no`. Alchemical derivatives and foreign-state energies
   do not include GaMD, so combining the two methods is rejected.
 - The resident kinetic-history implementation supports at most two
@@ -436,10 +451,12 @@ warning when the planned run ends before stage 5.
 
 ### Moving between CPU and GPU runs
 
-The single-energy-group CPU SIMD kernels now sum cluster and self
-contributions in double precision before writing the final energy. This
-also affects ordinary MD in this build. Older mixed-precision CPU runs,
-especially with few nonbonded threads, may have trained on shifted energies.
+CPU SIMD kernels now accumulate cluster and self contributions in double
+precision for a single energy group, and use double-precision bins and
+reduction for multiple energy groups. This also affects ordinary MD.
+Older CPU runs, especially with multiple `energygrps` or few nonbonded
+threads, may have trained on shifted energies. The temperature coupling
+groups (`tc-grps`) do not select the energy accumulator.
 Compare the same checkpoint before transferring those parameters. If the
 shift materially changes the boost, retrain using the intended configuration.
 

@@ -87,6 +87,7 @@ GaMDExecutionMode selectGaMDExecutionMode(const t_inputrec& inputrec,
                                           bool              havePpDomainDecomposition,
                                           bool              haveDDAtomOrdering,
                                           bool              haveSeparatePmeRank,
+                                          bool              useReplicaExchange,
                                           bool              doRerun);
 
 //! Returns a stable descriptive name for a GaMD execution mode.

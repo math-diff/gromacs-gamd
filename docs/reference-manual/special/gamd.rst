@@ -138,7 +138,13 @@ variables described below.
 columns are separate contributions and must be combined when a total bias is
 needed for reweighting.
 
-The reader accepts versions 1--4. Production and preparation snapshots still
+The reader accepts versions 1--4. A version-1 snapshot lacks partial-window
+statistics. Within a statistics stage it can resume training only on the
+first sample of a window. This restriction does not apply to fixed-parameter
+production. Each restart data line needs a terminating newline so a truncated
+force constant cannot be accepted as a shorter number.
+
+Production and preparation snapshots still
 use version 3. Statistics stages write version 4: the statistics include the
 saved step, while ``replay_bias`` records the thresholds and force constants
 used to compute its forces. Continuing from the matching checkpoint reuses
@@ -162,9 +168,15 @@ from its matching checkpoint before proceeding or transferring parameters.
 The reader validates parameters, statistics, window state and saved step.
 It reconciles each text file independently, retaining valid rows and
 regenerating a missing or torn row when the saved step is replayed.
-The terminating newline is part of a complete output row. An unterminated
-numeric row older than the replay step cannot be reconstructed from that
-step; restore the intact file before continuing.
+If a checkpoint is deliberately switched from training to production, its
+old training rows no longer describe the applied bias. The first production
+step validates its weights before replacing those rows at the configured
+output intervals. A weight failure leaves the training records intact.
+
+The terminating newline is part of a complete output row. An incomplete row
+with a known step before the replay step requires an intact copy of that row,
+even if an entire column is missing. Restore the file before continuing if
+no complete copy remains.
 Stage exports preserve the snapshot paired with the latest native checkpoint
 in ``gamd-restart-prev.dat`` until the next checkpoint replaces it.
 Counters and their text formatting are 64 bit.
@@ -179,7 +191,7 @@ before another deferred sample is recorded, including during CUDA Graph replay.
 This also applies when ``nstenergy`` and ``nstlog`` exceed the batch capacity.
 Thermostat sampling and center-of-mass removal follow ``nsttcouple`` and
 ``nstcomm``, not the file output intervals. The first step after restart
-or exchange refreshes the half-step kinetic history. Deferred NPT enthalpy
+refreshes the half-step kinetic history. Deferred NPT enthalpy
 uses the completed total energy and the reference-pressure pV for each box.
 Trajectory output waits for the GPU update that produced the requested
 coordinates and velocities. This wait does not force a flush of the energy
@@ -195,8 +207,11 @@ decomposition. Shell relaxation and flexible constraints require multiple
 force evaluations per step and are unsupported. Alchemical free-energy
 perturbation is rejected because neither the derivatives nor the foreign
 energies include the bias. MTS and ``mdrun -rerun``
-are rejected. CPU update does not
-provide a distributed GaMD energy/force reduction. The CPU reference path is
+are rejected. Run independent replicas without replica exchange: different
+bias parameters require cross-replica energies, which are not computed.
+An applied electric field adds force without contributing to the potential.
+It is supported with ``igamd=2`` but not with total or dual boosts.
+CPU update does not provide a distributed GaMD energy/force reduction. The CPU reference path is
 selected with ``-update cpu``. Single-rank CPU runs may still use the engine's
 DD-style atom ordering; their local periodic-boundary information and atom
 mapping remain in use.

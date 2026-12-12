@@ -156,8 +156,8 @@ CUDA Graph eligibility and replay retain their own scheduling checks. CPU
 GaMD requires CPU update; GPU update requires the supported resident path.
 Native CPU force work still controls its coordinate copies and event waits.
 Leap-frog needs the current half-step kinetic energy on the step *before*
-velocity scaling. Thermostat sampling, COM removal, inter-simulation signals,
-restart and post-exchange steps require current host data, independently of
+velocity scaling. Thermostat sampling, COM removal, inter-simulation signals
+and restart steps require current host data, independently of
 file output. An immediate update primes the next half-step history. Fixed-box
 GaMD can suspend graph replay for such a step without discarding the graphs;
 neighbor searches and dynamic-box virial updates still invalidate them.
@@ -188,7 +188,13 @@ version 4, with post-step statistics and the four pre-update parameters in
 and skips the already committed statistics update. A new production segment
 uses the trained state. Other stages still write version 3. Use the native
 checkpoint flag, not the absolute step, to decide when to reconcile files.
-A numeric prefix without a terminating newline is not a complete record.
+A numeric prefix without a terminating newline is not a complete restart
+or output record. Parse the text step number before validating the column
+count, and check for intact duplicates before rejecting an incomplete past
+sample. A transfer to production keeps the earlier history but regenerates
+the checkpoint step only after the new weights pass validation. The v1
+reader cannot recover a partial adaptive window: for a step-start snapshot
+the number of prior samples in the current window is (step - 1) modulo ntave.
 Once a stage export moves the latest checkpoint to the previous slot,
 further exports replace only the current file. Loading the previous slot
 keeps it protected until the next native checkpoint supersedes it.
@@ -205,7 +211,11 @@ the original output. The regression test injects a file-size-limit failure
 through the normal restart-loading entry and checks the original bytes.
 
 ``selectGaMDExecutionMode`` is the single setup-time check of supported GaMD
-configurations; ``createSimulationWorkload`` calls it before dynamics. The MD
+workloads; ``createSimulationWorkload`` passes the replica-exchange flag
+and calls it before dynamics. The selector rejects exchange because the
+replicas may train different potentials. The electric-field module registers
+its force before other providers. GaMD checks that registration against the
+boost type once, when reading ``gamd.in``, before reconciling files. The MD
 loop, ``do_force`` and the correction entry do not repeat its checks. Limits
 already enforced by native GPU update and PME (virtual sites, whole-molecule
 transforms, screw PBC) are not duplicated; relaxing one of those native rules
@@ -266,9 +276,18 @@ mapping; the GPU caller copies the device forces with ``copyDihedralForces``
 only at the selected step, independently of the shadow. Snapshot requests stage
 current host weights at their selected step without enabling the full shadow
 comparison. The native CPU bonded kernels carry no GaMD hooks: the former raw
-trace ``GMX_GAMD_DIH_RAW_DEBUG_FILE`` was removed, and ``bonded.cpp`` differs
-from the release only by the shared CMAP coefficient table used by the GPU
-kernel. The diagnostics implementation shares checked stdio output for the
+trace ``GMX_GAMD_DIH_RAW_DEBUG_FILE`` was removed. The CPU and CUDA kernels
+share the CMAP coefficient table. Both retain the last cell when a quotient
+just below the periodic endpoint rounds up to the grid size; the next grid
+point wraps to zero. This also applies to CPU force reconstruction after
+GPU bonded calculations.
+
+The multiple-group CPU SIMD accumulator stores only the two contributing
+lanes per adjacent atom pair. It accumulates and reduces those bins in
+double precision and converts each group-pair result to real once. The
+single-group kernel retains its per-cluster SIMD reduction.
+
+The diagnostics implementation shares checked stdio output for the
 dihedral and final-force snapshots and reports requested-file failures
 explicitly.
 

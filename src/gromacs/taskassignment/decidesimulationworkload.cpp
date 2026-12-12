@@ -131,7 +131,7 @@ SimulationWorkload createSimulationWorkload(const gmx::MDLogger& mdlog,
     simulationWorkload.useGpuPmeDecomposition       = useGpuPmeDecomposition;
     simulationWorkload.haveEwaldSurfaceContribution = haveEwaldSurfaceContribution(inputrec);
     simulationWorkload.useMts                       = inputrec.useMts;
-    simulationWorkload.gamdExecutionMode = selectGaMDExecutionMode(inputrec,
+    simulationWorkload.gamdExecutionMode            = selectGaMDExecutionMode(inputrec,
                                                                    useGpuForNonbonded,
                                                                    simulationWorkload.useGpuPme,
                                                                    useGpuForBonded,
@@ -139,6 +139,7 @@ SimulationWorkload createSimulationWorkload(const gmx::MDLogger& mdlog,
                                                                    havePpDomainDecomposition,
                                                                    haveDDAtomOrdering,
                                                                    haveSeparatePmeRank,
+                                                                   useReplicaExchange,
                                                                    doRerun);
     if (simulationWorkload.useGaMD())
     {

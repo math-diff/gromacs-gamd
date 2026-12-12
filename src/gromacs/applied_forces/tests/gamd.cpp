@@ -116,6 +116,7 @@ struct GaMDRuntimeChoices
     bool havePpDomainDecomposition = false;
     bool haveDDAtomOrdering        = false;
     bool haveSeparatePmeRank       = false;
+    bool useReplicaExchange        = false;
     bool doRerun                   = false;
 };
 
@@ -130,6 +131,7 @@ GaMDExecutionMode selectExecutionMode(const t_inputrec& inputrec, const GaMDRunt
                                    choices.havePpDomainDecomposition,
                                    choices.haveDDAtomOrdering,
                                    choices.haveSeparatePmeRank,
+                                   choices.useReplicaExchange,
                                    choices.doRerun);
 }
 
@@ -638,6 +640,101 @@ TEST_F(GaMDTest, NumericPrefixAtEndOfFileIsNotACompleteCheckpointRow)
     ASSERT_EQ(last.size(), 9U);
     EXPECT_NEAR(last[7], 0.2 / 4.184, 1e-9);
     EXPECT_DOUBLE_EQ(last[8], 0.0);
+}
+
+TEST_F(GaMDTest, TruncatedRestartNumberCannotOverrideAnIntactBackup)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    // 主文件在最后一个力常数中途结束，剩余的数字仍能解析为正数。
+    std::string broken = c_validGaMDRestart.substr(0, c_validGaMDRestart.find("statP"));
+    broken += "statD -1e99 1e99 0 0.001 0 0 0 0 0\nstatP 10 0 5 2 0 2 10 1 0.05";
+    writeGaMDProductionInput(broken);
+    GaMDDiagnostics diagnostics;
+    GaMDRuntime     runtime(diagnostics);
+    EXPECT_THROW_GMX(runtime.prepareStep(0, false), InconsistentInputError);
+    std::ofstream("gamd-restart-prev.dat") << c_validGaMDRestart;
+    EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(10, false, true).bias.kP, 0.1);
+}
+
+TEST_F(GaMDTest, MissingPastColumnRequiresAnIntactCopyOfThatStep)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    const std::string partial = "1 9 0 0 1 1 1 0";
+    std::ofstream("gamd-reweight.dat") << partial;
+    GaMDDiagnostics diagnostics;
+    GaMDRuntime     runtime(diagnostics);
+    EXPECT_THROW_GMX(runtime.prepareStep(10, false, true), InconsistentInputError);
+    EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-reweight.dat")), partial);
+
+    // 同一步后面还有完整副本时可以去重，只保留完整行。
+    std::ofstream("gamd-reweight.dat", std::ios::app) << "\n1 9 0 0 1 1 1 0 2\n";
+    gaMDModule_->prepareStep(10, false, true);
+    EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 1);
+    EXPECT_EQ(readLastNumericColumns("gamd-reweight.dat").at(8), 2);
+}
+
+TEST_F(GaMDTest, VersionOneTrainingCanOnlyResumeWithAnEmptyWindow)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    std::ofstream("gamd.in") << "igamd 1\niE 1\niEP 1\nreweight_nst 1\nsigma0P 6\n"
+                             << "ntcmdprep 0\nntcmd 4\nntebprep 0\nnteb 4\nntave 2\n";
+    const std::string state =
+            "params 1 1 1 1 0 4 0 4 2 1 25.104 25.104\n"
+            "statP 10 0 5 2 0 2 0 0 0\nstatD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+    // 第四步求力前缺少第三步样本；第三步本身则从空窗口开始。
+    std::ofstream("gamd-restart.dat") << "version 1\nsaved_step 4\n" << state;
+    GaMDDiagnostics diagnostics;
+    GaMDRuntime     runtime(diagnostics);
+    EXPECT_THROW_GMX(runtime.prepareStep(4, false, true), InconsistentInputError);
+    std::ofstream("gamd-restart.dat") << "version 1\nsaved_step 3\n" << state;
+    gaMDModule_->prepareStep(3, false, true);
+    gaMDModule_->finalizeCurrentStep(3, 1, 0);
+    gaMDModule_->prepareStep(4);
+    gaMDModule_->finalizeCurrentStep(4, 9, 0);
+    EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(5).bias.kP, 0.1);
+}
+
+TEST_F(GaMDTest, TransferRegeneratesBothRowsOnlyAfterProductionWeightIsSafe)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    std::ofstream("gamd.in")
+            << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 1\npara_nst 1\nsigma0P 6\n";
+    std::ofstream("gamd-restart.dat")
+            << "version 4\nsaved_step 4\nproduction_restart 0\n"
+            << "params 1 1 1 1 0 2 0 2 2 1 25.104 25.104\nreplay_bias 10 0.1 0 0\n"
+            << "windowP 0 0 0\nwindowD 0 0 0\nstatP 20 0 10 5 0 4 20 1 0.05\n"
+            << "statD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+    const std::string oldWeights    = "1 3 0 0 1 1 1 0 0\n1 4 0 0 1 1 1 0 0\n";
+    const std::string oldParameters = "1 4 4 20 0 10 5 20 1 0.05 0 0 0 0 0 0 0\n";
+    std::ofstream("gamd-reweight.dat") << oldWeights;
+    std::ofstream("gamd-para.dat") << oldParameters;
+
+    // 越界退出时，不能因为切换阶段就破坏训练记录。
+    GaMDDiagnostics diagnostics;
+    GaMDRuntime     runtime(diagnostics);
+    runtime.prepareStep(4, false, true);
+    EXPECT_THROW_GMX(runtime.finalizeCurrentStep(4, 0, 0, nullptr), SimulationInstabilityError);
+    EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-reweight.dat")), oldWeights);
+    EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-para.dat")), oldParameters);
+
+    // 新参数给出 s=0.6 和 B=1.6 kJ/mol，保留第三步，第四步只写一次。
+    gaMDModule_->prepareStep(4, false, true);
+    gaMDModule_->finalizeCurrentStep(4, 12, 0);
+    EXPECT_EQ(countNumericRows("gamd-para.dat"), 1);
+    EXPECT_EQ(readLastNumericColumns("gamd-para.dat").at(2), 5);
+    EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 2);
+    const auto weights = readLastNumericColumns("gamd-reweight.dat");
+    EXPECT_DOUBLE_EQ(weights.at(4), 0.6);
+    EXPECT_NEAR(weights.at(7), 1.6 / 4.184, 1e-9);
 }
 
 TEST_F(GaMDTest, ProductionRejectsSubFloorWeightsBeforeWritingRecords)
@@ -1210,6 +1307,19 @@ TEST_F(GaMDTest, OnlyGaMDRejectsFreeEnergyPerturbation)
     }
     inputrec.bDoGaMD = false;
     EXPECT_EQ(GaMDExecutionMode::Disabled, selectExecutionMode(inputrec, choices));
+}
+
+TEST(GaMDExecutionTest, OnlyGaMDRejectsReplicaExchange)
+{
+    t_inputrec inputrec;
+    setSupportedGaMDInput(&inputrec);
+    GaMDRuntimeChoices choices;
+    choices.useReplicaExchange = true;
+    EXPECT_THROW_GMX(selectExecutionMode(inputrec, choices), InconsistentInputError);
+    choices.useGpuUpdate = false;
+    EXPECT_THROW_GMX(selectExecutionMode(inputrec, choices), InconsistentInputError);
+    inputrec.bDoGaMD = false;
+    EXPECT_EQ(selectExecutionMode(inputrec, choices), GaMDExecutionMode::Disabled);
 }
 
 TEST_F(GaMDTest, GaMDRejectsRerun)

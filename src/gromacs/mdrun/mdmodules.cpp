@@ -194,8 +194,11 @@ ForceProviders* MDModules::initForceProviders(gmx_wallcycle* wallCycle)
 {
     GMX_RELEASE_ASSERT(impl_->forceProviders_ == nullptr,
                        "Force providers initialized multiple times");
-    impl_->forceProviders_ = std::make_unique<ForceProviders>(wallCycle);
-    impl_->field_->initForceProviders(impl_->forceProviders_.get());
+    // 先让电场模块独自注册，复用它对三个方向振幅的判断，不把其他外力误认成电场。
+    auto providers = std::make_unique<ForceProviders>(wallCycle);
+    impl_->field_->initForceProviders(providers.get());
+    impl_->gamd_->setElectricFieldActive(providers->hasForceProvider());
+    impl_->forceProviders_ = std::move(providers);
     impl_->gamd_->initForceProviders(impl_->forceProviders_.get());
     impl_->densityFitting_->initForceProviders(impl_->forceProviders_.get());
     impl_->qmmm_->initForceProviders(impl_->forceProviders_.get());

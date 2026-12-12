@@ -77,6 +77,11 @@ IMDOutputProvider* GaMDMDModule::outputProvider()
 
 void GaMDMDModule::initForceProviders(ForceProviders* /* forceProviders */) {}
 
+void GaMDMDModule::setElectricFieldActive(bool active)
+{
+    runtime_->setElectricFieldActive(active);
+}
+
 void GaMDMDModule::subscribeToSimulationSetupNotifications(MDModulesNotifiers* notifiers)
 {
     // 复用引擎的日志目标，不再绕过它直接写 stderr。
