@@ -195,6 +195,9 @@ sample. A transfer to production keeps the earlier history but regenerates
 the checkpoint step only after the new weights pass validation. The v1
 reader cannot recover a partial adaptive window: for a step-start snapshot
 the number of prior samples in the current window is (step - 1) modulo ntave.
+For v4, the count is step modulo ntave. Validate each enabled training
+window before choosing a restart candidate. During text recovery, accept
+NaN only in the parameter blocks of disabled boosts.
 Once a stage export moves the latest checkpoint to the previous slot,
 further exports replace only the current file. Loading the previous slot
 keeps it protected until the next native checkpoint supersedes it.
@@ -285,7 +288,10 @@ GPU bonded calculations.
 The multiple-group CPU SIMD accumulator stores only the two contributing
 lanes per adjacent atom pair. It accumulates and reduces those bins in
 double precision and converts each group-pair result to real once. The
-single-group kernel retains its per-cluster SIMD reduction.
+single-group kernel retains its per-cluster SIMD reduction. Both plain-C
+kernels accumulate cluster, pair and self energies in double precision
+before writing each list's results to ``real``. Only the grouped plain-C
+path needs reusable per-thread arrays for these sums.
 
 The diagnostics implementation shares checked stdio output for the
 dihedral and final-force snapshots and reports requested-file failures

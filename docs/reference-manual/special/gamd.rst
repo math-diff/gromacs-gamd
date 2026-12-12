@@ -140,9 +140,12 @@ needed for reweighting.
 
 The reader accepts versions 1--4. A version-1 snapshot lacks partial-window
 statistics. Within a statistics stage it can resume training only on the
-first sample of a window. This restriction does not apply to fixed-parameter
-production. Each restart data line needs a terminating newline so a truncated
-force constant cannot be accepted as a shorter number.
+first sample of a window. When resuming training, each active window must
+contain ``(saved_step - 1) % ntave`` samples for a step-start snapshot (v1--v3)
+or ``saved_step % ntave`` samples for a completed step (v4). The preparation
+stages have empty windows. Fixed-parameter production does not resume a
+training window. Each restart data line needs a terminating newline so a
+truncated force constant cannot be accepted as a shorter number.
 
 Production and preparation snapshots still
 use version 3. Statistics stages write version 4: the statistics include the
@@ -173,10 +176,11 @@ old training rows no longer describe the applied bias. The first production
 step validates its weights before replacing those rows at the configured
 output intervals. A weight failure leaves the training records intact.
 
-The terminating newline is part of a complete output row. An incomplete row
-with a known step before the replay step requires an intact copy of that row,
-even if an entire column is missing. Restore the file before continuing if
-no complete copy remains.
+A complete output row ends with a newline and has finite numeric fields.
+Only the seven parameter columns of an inactive boost may contain NaN.
+An invalid or incomplete row with a known step before the replay step
+requires an intact copy of that row. Restore the file before continuing
+if no complete copy remains.
 Stage exports preserve the snapshot paired with the latest native checkpoint
 in ``gamd-restart-prev.dat`` until the next checkpoint replaces it.
 Counters and their text formatting are 64 bit.

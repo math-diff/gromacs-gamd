@@ -319,6 +319,13 @@ Keep the final newline on every restart field. An incomplete numeric field
 invalidates that candidate even if its remaining digits parse as a number.
 Version 1 lacks partial-window statistics. During a statistics stage, resume
 v1 training at the first sample of a window or use a newer, matching snapshot.
+When resuming training, a window count inconsistent with the saved step
+invalidates that snapshot. Keep the matching backup rather than editing the
+count: the window mean and variance depend on the missing samples.
+
+All reweighting values must be finite. In `gamd-para.dat`, NaN is valid only
+in the columns of a disabled boost. A damaged checkpoint row can be regenerated;
+an earlier damaged row needs an intact copy.
 
 For an ordinary checkpoint continuation, keep the original `irest_gamd` setting.
 If you explicitly switch a training checkpoint to production with

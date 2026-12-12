@@ -678,6 +678,77 @@ TEST_F(GaMDTest, MissingPastColumnRequiresAnIntactCopyOfThatStep)
     EXPECT_EQ(readLastNumericColumns("gamd-reweight.dat").at(8), 2);
 }
 
+TEST_F(GaMDTest, NonFiniteRowsNeedAValidCopyOrReplay)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    std::ofstream("gamd.in")
+            << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 1\npara_nst 1\nsigma0P 6\n";
+    GaMDDiagnostics   diagnostics;
+    const std::string unused = " nan nan nan nan nan nan nan\n";
+    const std::string past   = "1 9 5 10 0 5 2 10 1 0.1" + unused;
+
+    // 过去的重加权行不允许有非有限值，启用的总势能列也不能借用二面角的占位符。
+    for (const char* invalid : { "nan", "inf", "-inf" })
+    {
+        std::ofstream("gamd-reweight.dat") << "1 9 0 0 1 1 1 0 " << invalid << "\n";
+        GaMDRuntime weights(diagnostics);
+        EXPECT_THROW_GMX(weights.prepareStep(10, false, true), InconsistentInputError);
+        std::ofstream("gamd-reweight.dat") << "1 9 0 0 1 1 1 0 0\n";
+        std::ofstream("gamd-para.dat") << "1 9 5 10 0 5 2 10 1 " << invalid << unused;
+        GaMDRuntime parameters(diagnostics);
+        EXPECT_THROW_GMX(parameters.prepareStep(10, false, true), InconsistentInputError);
+    }
+
+    // 先遇到坏行也必须保留后面的好副本；检查点行可以用本步计算结果补写。
+    std::ofstream("gamd-reweight.dat")
+            << "1 9 0 0 1 1 1 nan 0\n1 9 0 0 1 1 1 2 0\n1 10 0 0 inf 1 1 0 0\n";
+    std::ofstream("gamd-para.dat") << past << "1 10 5 10 0 5 2 10 1 nan" << unused;
+    gaMDModule_->prepareStep(10, false, true);
+    gaMDModule_->finalizeCurrentStep(10, 8.0, 0.0);
+    const auto rows = readNumericRows("gamd-reweight.dat");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_DOUBLE_EQ(rows[0].at(7), 2);
+    EXPECT_NEAR(rows[1].at(7), 0.2 / 4.184, 1e-9);
+    EXPECT_EQ(countNumericRows("gamd-para.dat"), 2);
+    EXPECT_DOUBLE_EQ(readLastNumericColumns("gamd-para.dat").at(9), 0.1);
+}
+
+TEST_F(GaMDTest, TrainingWindowCountDependsOnSnapshotTiming)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    std::ofstream("gamd.in")
+            << "igamd 3\niE 1\niEP 1\niED 1\nreweight_nst 1\nsigma0P 6\nsigma0D 6\n"
+            << "ntcmdprep 0\nntcmd 4\nntebprep 0\nnteb 4\nntave 4\n";
+    const std::string state =
+            "saved_step 6\nproduction_restart 0\nparams 3 1 1 1 0 4 0 4 4 1 25.104 25.104\n"
+            "statP 10 0 5 2 0 6 10 1 0.1\nstatD 5 0 2 1 0 6 5 1 0.2\n";
+    const std::string current = "version 4\nreplay_bias 9 0.1 4 0.2\n" + state;
+    GaMDDiagnostics   diagnostics;
+
+    // 第六步的旧版快照只含第五步，v4 必须同时含第五、六步。
+    std::ofstream("gamd-restart.dat") << "version 3\n" << state << "windowP 2 5 2\nwindowD 2 2 1\n";
+    GaMDRuntime legacy(diagnostics);
+    EXPECT_THROW_GMX(legacy.prepareStep(6, false, true), InconsistentInputError);
+    std::ofstream("gamd-restart.dat") << current << "windowP 0 0 0\nwindowD 2 2 1\n";
+    GaMDRuntime missingPotential(diagnostics);
+    EXPECT_THROW_GMX(missingPotential.prepareStep(6, false, true), InconsistentInputError);
+    std::ofstream("gamd-restart.dat") << current << "windowP 2 5 2\nwindowD 1 2 0\n";
+    GaMDRuntime missingDihedral(diagnostics);
+    EXPECT_THROW_GMX(missingDihedral.prepareStep(6, false, true), InconsistentInputError);
+
+    // 坏主文件不能挡住同一步的完整备份，重放时先取备份的步首偏置。
+    std::ofstream("gamd-restart-prev.dat") << "version 4\nreplay_bias 8 0.1 3 0.2\n"
+                                           << state << "windowP 2 5 2\nwindowD 2 2 1\n";
+    const auto bias = gaMDModule_->prepareStep(6, false, true).bias;
+    EXPECT_DOUBLE_EQ(bias.thresholdP, 8);
+    EXPECT_DOUBLE_EQ(bias.thresholdD, 3);
+}
+
 TEST_F(GaMDTest, VersionOneTrainingCanOnlyResumeWithAnEmptyWindow)
 {
     TestFileManager        fileManager;

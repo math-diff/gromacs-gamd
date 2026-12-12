@@ -130,8 +130,11 @@ FILE* openGaMDTextOutput(FilePtr* file, const char* filename, const char* header
     return file->get();
 }
 
+//! 只有参数表会给未启用的偏置分量写入 NaN。
+constexpr int c_parameterColumns = 17;
+
 /*! \internal \brief Validates a complete legacy output row, including NaN placeholders. */
-bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* step)
+bool parseGaMDTextRow(const std::string& line, int expectedColumns, int boostType, int64_t* step)
 {
     const std::vector<std::string> tokens = splitString(line);
     if (tokens.size() < 2)
@@ -147,10 +150,25 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* ste
         {
             return false;
         }
-        for (const std::string& value : tokens)
+        for (int column = 0; column < expectedColumns; ++column)
         {
-            // NaN 占位列也符合旧输出协议，doubleFromString 会保留它们。
-            doubleFromString(value.c_str());
+            const double value = doubleFromString(tokens[column].c_str());
+            if (std::isfinite(value))
+            {
+                continue;
+            }
+
+            // 参数表前三列是间隔、步号和阶段，之后依次是总势能和二面角各七列。
+            if (expectedColumns != c_parameterColumns || !std::isnan(value))
+            {
+                return false;
+            }
+            const bool unusedPotential = column >= 3 && column < 10 && !gaMDUsesPotentialBoost(boostType);
+            const bool unusedDihedral = column >= 10 && !gaMDUsesDihedralBoost(boostType);
+            if (!unusedPotential && !unusedDihedral)
+            {
+                return false;
+            }
         }
     }
     catch (const InvalidInputError&)
@@ -169,6 +187,7 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* ste
 /*! \internal \brief Atomically retains complete unique output rows through the checkpoint step. */
 bool reconcileGaMDTextFile(const char*     filename,
                            int             expectedColumns,
+                           int             boostType,
                            int64_t         savedStep,
                            int64_t         replayStep,
                            const MDLogger& logger)
@@ -211,7 +230,7 @@ bool reconcileGaMDTextFile(const char*     filename,
         }
 
         int64_t rowStep = -1;
-        if (!parseGaMDTextRow(line, expectedColumns, &rowStep) || !terminated)
+        if (!parseGaMDTextRow(line, expectedColumns, boostType, &rowStep) || !terminated)
         {
             if (rowStep >= 0 && rowStep < replayStep)
             {
@@ -651,11 +670,11 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
         return std::nullopt;
     }
     // 只有统计阶段的 v4 文件带回放参数，旧版不能混入这一行。
+    const GaMDStage savedStage    = state.parameters.stageAt(state.savedStep);
     const auto& bias          = state.replayBias;
     const bool  hasReplayBias = fields.count("replay_bias") != 0;
     if (hasReplayBias != (state.version == 4)
-        || (hasReplayBias
-            && (state.productionRestart || !gaMDUpdatesStatistics(state.parameters.stageAt(state.savedStep))))
+        || (hasReplayBias && (state.productionRestart || !gaMDUpdatesStatistics(savedStage)))
         || !std::isfinite(bias.thresholdP) || !std::isfinite(bias.thresholdD)
         || !std::isfinite(bias.kP) || !std::isfinite(bias.kD) || bias.kP < 0 || bias.kD < 0)
     {
@@ -671,14 +690,41 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*  filename,
         *error = "GaMD restart contains invalid or non-finite saved state.";
         return std::nullopt;
     }
-    // v1 保存步首状态但不含窗口。统计段按整窗对齐，只有第一步不需要此前的样本。
-    if (resumeAdaptiveRun && state.version == 1 && !state.productionRestart
-        && gaMDUpdatesStatistics(state.parameters.stageAt(state.savedStep))
-        && (state.savedStep - 1) % state.parameters.averagingWindow != 0)
+    // 训练各段都按整窗对齐。准备段不采样，固定生产不再使用训练窗口。
+    if (resumeAdaptiveRun && !state.productionRestart && savedStage != GaMDStage::Production)
     {
-        *error = "GaMD restart version 1 lacks the partial statistics window. "
-                 "Resume at the first sample of a window or use a snapshot with window statistics.";
-        return std::nullopt;
+        int64_t expectedCount = 0;
+        if (gaMDUpdatesStatistics(savedStage))
+        {
+            // v4 已计入保存步；旧版保存的是这一步求力前的状态。
+            int64_t lastSample = state.savedStep;
+            if (state.version < 4)
+            {
+                --lastSample;
+            }
+            expectedCount = lastSample % state.parameters.averagingWindow;
+        }
+        if (state.version == 1 && expectedCount != 0)
+        {
+            *error = "GaMD restart version 1 lacks the partial statistics window. "
+                     "Resume at the first sample of a window or use a snapshot with window "
+                     "statistics.";
+            return std::nullopt;
+        }
+        // 在选择主文件或备份之前只检查实际参与训练的分量。
+        const int boostType = state.parameters.boostType;
+        if ((gaMDUsesPotentialBoost(boostType) && state.potentialWindow.count != expectedCount)
+            || (gaMDUsesDihedralBoost(boostType) && state.dihedralWindow.count != expectedCount))
+        {
+            *error = formatString("GaMD restart window count mismatch at step %" PRId64
+                                  ": expected %" PRId64 " samples per active boost, got P=%" PRId64
+                                  " and D=%" PRId64 ".",
+                                  state.savedStep,
+                                  expectedCount,
+                                  state.potentialWindow.count,
+                                  state.dihedralWindow.count);
+            return std::nullopt;
+        }
     }
     return state;
 }
@@ -943,11 +989,17 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
 void GaMDRuntime::reconcileTextOutput(int64_t throughStep, int64_t replayStep)
 {
     // 一份文件完整不代表另一份也完整，必须分别判断是否需要补写。
-    if (reconcileGaMDTextFile("gamd-reweight.dat", 9, throughStep, replayStep, diagnostics_.logger()))
+    if (reconcileGaMDTextFile(
+                "gamd-reweight.dat", 9, parameters_.boostType, throughStep, replayStep, diagnostics_.logger()))
     {
         retainedReweightStep_ = throughStep;
     }
-    if (reconcileGaMDTextFile("gamd-para.dat", 17, throughStep, replayStep, diagnostics_.logger()))
+    if (reconcileGaMDTextFile("gamd-para.dat",
+                              c_parameterColumns,
+                              parameters_.boostType,
+                              throughStep,
+                              replayStep,
+                              diagnostics_.logger()))
     {
         retainedParameterStep_ = throughStep;
     }
