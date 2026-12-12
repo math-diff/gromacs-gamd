@@ -95,7 +95,16 @@ struct GaMDParameters
     double potentialSigmaLimit = 6.0 * c_cal2Joule;
     //! Dihedral-boost deviation limit in kJ/mol.
     double dihedralSigmaLimit = 6.0 * c_cal2Joule;
+
+    //! Determine the stage from the validated schedule and restart mode.
+    GaMDStage stageAt(int64_t step) const;
 };
+
+//! Only statistics stages need pre-update parameters for a same-step replay.
+inline bool gaMDUpdatesStatistics(GaMDStage stage)
+{
+    return stage == GaMDStage::ConventionalStatistics || stage == GaMDStage::BoostStatistics;
+}
 
 //! 输入和重启文件共用阶段校验；空字符串表示这些计数可以安全使用。
 std::string gaMDStageParameterError(const GaMDParameters& parameters);
@@ -143,7 +152,7 @@ public:
                                        gmx_wallcycle* wallCycle);
     //! Records the MD checkpoint decision; the MD loop calls this before prepareStep().
     void setCheckpointingThisStep(bool checkpointingThisStep);
-    //! Commits eligible restart state before the MD energy buffers are reset.
+    //! Commits completed statistics and flushed output before the native checkpoint.
     void writeRestartState(int64_t step);
     //! Logs if the requested run cannot reach production; the MD loop calls it on its first step.
     void warnIfRunTooShort(int64_t initStep, int64_t numSteps);
@@ -153,27 +162,22 @@ private:
     void loadParameters();
     //! Selects a valid matching restart snapshot before restoring state.
     void loadRestartStateIfNeeded(int64_t step);
-    //! Flushes outputs and atomically replaces the restart commit record.
-    void saveRestartState(int64_t step);
-    //! Maps a validated step to a GaMD stage, including production restart.
-    GaMDStage determineStage(int64_t step) const;
 
     //! Writes one eligible parameter row in the legacy units and order.
     void writeParameterLine(int64_t step, bool flushOutput);
     //! Writes one eligible bias record with energies converted to kcal/mol.
     void writeReweightRecord(int64_t step, const GaMDStepResult& record, bool flushOutput);
-    //! Reports whether checkpoint reconciliation already retained this row.
-    bool suppressTextOutputForStep(int64_t step) const;
     //! Closes owned outputs and throws FileIOError if closing fails.
     void closeOutputFiles();
 
     //! Rejects non-finite bias values and logs the existing force-weight floor.
-    double validateAndClampScale(const char*                 label,
-                                 double                      rawScale,
-                                 double                      energy,
-                                 const GaMDEnergyStatistics& statistics,
-                                 int64_t                     step,
-                                 bool*                       warnedAtFloor);
+    double validateAndClampScale(const char* label,
+                                 double      rawScale,
+                                 double      energy,
+                                 double      threshold,
+                                 double      forceConstant,
+                                 int64_t     step,
+                                 bool*       warnedAtFloor);
     //! Evaluates the current bias and, once boosting has started, validates and clamps both weights.
     GaMDStepResult evaluateClampedBias(int64_t step, double potentialEnergy, double dihedralEnergy);
 
@@ -189,11 +193,15 @@ private:
     GaMDStepResult stepResult_;
     int64_t        lastAccountedStep_ = -1;
 
+    //! The matching native checkpoint is in the previous file, not the latest stage export.
+    bool    preservePreviousRestart_         = false;
     bool    restartLoadAttempted_            = false;
-    bool    forceProductionRestart_          = false;
+    //! A matching adaptive snapshot already includes this step in its statistics.
+    int64_t replayStep_                      = -1;
     bool    checkpointingThisStep_           = false;
     bool    bufferedProductionOutputEnabled_ = false;
-    int64_t suppressTextOutputStep_          = -1;
+    int64_t retainedParameterStep_           = -1;
+    int64_t retainedReweightStep_            = -1;
     bool    warnedPotentialScaleFloor_       = false;
     bool    warnedDihedralScaleFloor_        = false;
     int     debug_                           = 0;

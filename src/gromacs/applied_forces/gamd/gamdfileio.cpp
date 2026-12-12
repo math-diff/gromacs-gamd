@@ -161,11 +161,11 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* ste
  * rebuilt to contain exactly one complete row per step through savedStep.
  * Re-running this repair after another interruption is safe and idempotent. */
 /*! \internal \brief Atomically retains complete unique output rows through the checkpoint step. */
-void reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t savedStep, const MDLogger& logger)
+bool reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t savedStep, const MDLogger& logger)
 {
     if (!fileExists(filename))
     {
-        return;
+        return false;
     }
 
     TextReader input(filename);
@@ -256,6 +256,7 @@ void reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t sa
                                      futureRows,
                                      duplicateRows);
     }
+    return rowsByStep.count(savedStep) != 0;
 }
 
 /*! \internal \brief Writes all persisted statistics in the legacy column order. */
@@ -278,7 +279,7 @@ void writeStatsLine(FILE* fp, const char* name, const GaMDEnergyStatistics& s)
 /*! \internal \brief Converts the nine statistics fields of a size-checked restart row. */
 GaMDEnergyStatistics readStatsLine(ArrayRef<const std::string> columns)
 {
-    // 列顺序与版本 1--3 的文本协议一致，转换失败由候选快照解析器统一报告。
+    // 各版本的统计列顺序相同，转换失败由候选快照解析器统一报告。
     return { doubleFromString(columns[1].c_str()), doubleFromString(columns[2].c_str()),
              doubleFromString(columns[3].c_str()), doubleFromString(columns[4].c_str()),
              doubleFromString(columns[5].c_str()), int64FromString(columns[6].c_str()),
@@ -302,44 +303,20 @@ GaMDWindowStatistics readWindowStatsLine(ArrayRef<const std::string> columns)
 
 } // namespace
 
-void GaMDRuntime::saveRestartState(int64_t step)
+void GaMDRuntime::writeRestartState(int64_t step)
 {
-    if (!parametersLoaded_)
+    // 两个训练边界即使不写 .cpt，也要交付本步刚算完的参数。
+    const bool stageBoundary = parameters_.restartMode == 0
+                               && (step == parameters_.conventionalEnd
+                                   || step == parameters_.conventionalEnd + parameters_.boostLength);
+    if (!parametersLoaded_ || step < 0 || (!checkpointingThisStep_ && !stageBoundary))
     {
         return;
     }
 
-    if (step < 0)
-    {
-        return;
-    }
-
-    const GaMDStage currentStage          = determineStage(step);
-    const bool      saveAtCmdStatBoundary = (step == parameters_.conventionalEnd);
-    const bool saveAtBoostStatBoundary = (step == parameters_.conventionalEnd + parameters_.boostLength);
-    const bool inBoostStatPhase     = (currentStage == GaMDStage::BoostStatistics);
-    const bool inProductionPhase    = (currentStage == GaMDStage::Production);
-    const bool saveDuringBoostStat  = (inBoostStatPhase && checkpointingThisStep_);
-    const bool saveDuringProduction = (inProductionPhase && checkpointingThisStep_);
-
-    if (!saveAtCmdStatBoundary && !saveAtBoostStatBoundary && !saveDuringBoostStat && !saveDuringProduction)
-    {
-        return;
-    }
-
-    /* During the pure cMD preparation window (step <= ntcmdprep), GaMD has not
-     * started accumulating statistics yet. Writing a restart file there only
-     * produces an almost empty state that is not useful for resume logic.
-     *
-     * Save once when the cMD statistics stage ends (step == ntcmd), save during
-     * the boost-stat stage on the same steps where .cpt checkpointing happens,
-     * and force one final save at step == ntcmd + nteb when the adaptive
-     * parameter updates finish.
-     */
-    if (step <= parameters_.conventionalPrepEnd && !inProductionPhase)
-    {
-        return;
-    }
+    const bool adaptive = gaMDUpdatesStatistics(stepPlan_.bias.stage);
+    GMX_RELEASE_ASSERT(!adaptive || lastAccountedStep_ == step,
+                       "Save adaptive GaMD statistics only after accounting for this step");
 
     const char* tmpName      = "gamd-restart.dat.tmp";
     const char* finalName    = "gamd-restart.dat";
@@ -358,9 +335,20 @@ void GaMDRuntime::saveRestartState(int64_t step)
     }
 
     std::fprintf(fp, "# GaMD restart state\n");
-    std::fprintf(fp, "version 3\n");
+    // 生产阶段和准备阶段没有统计更新，保留原有 v3 格式。
+    if (adaptive)
+    {
+        const auto& bias = stepPlan_.bias;
+        std::fprintf(fp, "version 4\n");
+        std::fprintf(
+                fp, "replay_bias %.17g %.17g %.17g %.17g\n", bias.thresholdP, bias.kP, bias.thresholdD, bias.kD);
+    }
+    else
+    {
+        std::fprintf(fp, "version 3\n");
+    }
     std::fprintf(fp, "saved_step %" PRId64 "\n", step);
-    std::fprintf(fp, "production_restart %d\n", static_cast<int>(forceProductionRestart_));
+    std::fprintf(fp, "production_restart %d\n", parameters_.restartMode);
 
     // 参数也写出，续跑时做一致性检查
     std::fprintf(fp,
@@ -390,15 +378,13 @@ void GaMDRuntime::saveRestartState(int64_t step)
         GMX_THROW(FileIOError(formatString("Failed to close %s after writing GaMD restart state.", tmpName)));
     }
 
-    // Keep the previous commit record. If the process dies after this update
-    // but before the matching .cpt is committed, continuation can select the
-    // previous restart whose saved_step matches the checkpoint.
-    if (fileExists(finalName))
+    // 阶段边界只更新训练结果，必须保留与磁盘上 .cpt 匹配的那一份。
+    if (fileExists(finalName) && (!preservePreviousRestart_ || !fileExists(previousName)))
     {
-        std::remove(previousName);
         gmx_file_rename(finalName, previousName);
     }
     gmx_file_rename(tmpName, finalName);
+    preservePreviousRestart_ = !checkpointingThisStep_;
 }
 
 namespace
@@ -436,6 +422,8 @@ struct GaMDRestartState
     bool productionRestart = false;
     //! Whether the input explicitly supplied the production-mode field.
     bool hasProductionRestart = false;
+    //! Bias in effect before the saved adaptive step updated the statistics.
+    GaMDBiasParameters replayBias;
     //! Persisted physical and stage parameters.
     GaMDParameters parameters;
     //! Persisted potential-energy statistics.
@@ -485,6 +473,10 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
             {
                 expectedColumns = 2;
             }
+            else if (field == "replay_bias")
+            {
+                expectedColumns = 5;
+            }
             else if (field == "params")
             {
                 expectedColumns = 13;
@@ -533,6 +525,13 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
                     }
                     state.productionRestart    = (productionRestart == 1);
                     state.hasProductionRestart = true;
+                }
+                else if (field == "replay_bias")
+                {
+                    state.replayBias.thresholdP = doubleFromString(columns[1].c_str());
+                    state.replayBias.kP         = doubleFromString(columns[2].c_str());
+                    state.replayBias.thresholdD = doubleFromString(columns[3].c_str());
+                    state.replayBias.kD         = doubleFromString(columns[4].c_str());
                 }
                 else if (field == "params")
                 {
@@ -590,7 +589,7 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
             return std::nullopt;
         }
     }
-    if (state.version < 1 || state.version > 3)
+    if (state.version < 1 || state.version > 4)
     {
         *error = "Unsupported GaMD restart version " + std::to_string(state.version) + ".";
         return std::nullopt;
@@ -600,15 +599,28 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
         *error = "GaMD restart is missing window statistics.";
         return std::nullopt;
     }
-    if (state.version == 3 && !state.hasProductionRestart)
+    if (state.version >= 3 && !state.hasProductionRestart)
     {
-        *error = "GaMD restart version 3 requires production_restart.";
+        *error = "GaMD restart version " + std::to_string(state.version)
+                 + " requires production_restart.";
         return std::nullopt;
     }
     // 连备份也先校验完整阶段参数，不能把坏计数恢复到正在运行的模拟。
     *error = gaMDStageParameterError(state.parameters);
     if (!error->empty())
     {
+        return std::nullopt;
+    }
+    // 只有统计阶段的 v4 文件带回放参数，旧版不能混入这一行。
+    const auto& bias          = state.replayBias;
+    const bool  hasReplayBias = fields.count("replay_bias") != 0;
+    if (hasReplayBias != (state.version == 4)
+        || (hasReplayBias
+            && (state.productionRestart || !gaMDUpdatesStatistics(state.parameters.stageAt(state.savedStep))))
+        || !std::isfinite(bias.thresholdP) || !std::isfinite(bias.thresholdD)
+        || !std::isfinite(bias.kP) || !std::isfinite(bias.kD) || bias.kP < 0 || bias.kD < 0)
+    {
+        *error = "Invalid or missing GaMD replay_bias for this restart version.";
         return std::nullopt;
     }
     if (state.savedStep < 0 || !validStats(state.potentialStatistics) || !validStats(state.dihedralStatistics)
@@ -690,6 +702,8 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
     }
     else if (previousMatches)
     {
+        // 从上一份恢复后，即使又在提交 .cpt 前中断，这份记录仍然可用。
+        preservePreviousRestart_ = true;
         restartFilename = "gamd-restart-prev.dat";
         selectedState   = &previousState.value();
         GMX_LOG(diagnostics_.logger().warning)
@@ -747,6 +761,12 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                              parameters_.restartMode)));
     }
 
+    // 转生产直接使用步末统计。只有原轨迹从相同步号重算时才重放步首偏置。
+    if (!explicitProductionRestart && savedState.version == 4 && savedState.savedStep == step)
+    {
+        replayStep_    = step;
+        stepPlan_.bias = savedState.replayBias;
+    }
     potentialStatistics_ = savedState.potentialStatistics;
     dihedralStatistics_  = savedState.dihedralStatistics;
     if (savedState.version >= 2)
@@ -758,17 +778,6 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
     {
         potentialWindowStatistics_ = {};
         dihedralWindowStatistics_  = {};
-    }
-
-    // 检查点续跑时把两个文本输出重整到快照步；不带 irest_gamd 的续跑一定走到这里。
-    if (checkpointContinuation)
-    {
-        reconcileGaMDTextFile("gamd-reweight.dat", 9, savedState.savedStep, diagnostics_.logger());
-        reconcileGaMDTextFile("gamd-para.dat", 17, savedState.savedStep, diagnostics_.logger());
-        if (savedState.savedStep == step)
-        {
-            suppressTextOutputStep_ = savedState.savedStep;
-        }
     }
 
     if (explicitProductionRestart)
@@ -790,6 +799,18 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                     restartNtcmd)));
         }
 
+        // 旧程序在结算前保存，最后一个未完成的窗口无法只靠快照还原。
+        if (savedState.version < 4 && !restartFileIsProductionRestart
+            && savedState.savedStep == restartNtcmd + restartNteb)
+        {
+            GMX_LOG(diagnostics_.logger().warning)
+                    .asParagraph()
+                    .appendText(
+                            "This legacy GaMD snapshot may lack the final adaptive sample. "
+                            "To include it, continue the matching checkpoint with irest_gamd=0 "
+                            "through the first production step before transferring parameters.");
+        }
+
         // In irest_gamd mode the stage-control counters can be omitted from
         // gamd.in. Keep the values from the restart file for provenance/output.
         parameters_.conventionalPrepEnd = savedParameters.conventionalPrepEnd;
@@ -797,8 +818,6 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
         parameters_.boostPrepLength     = savedParameters.boostPrepLength;
         parameters_.boostLength         = savedParameters.boostLength;
         parameters_.averagingWindow     = savedParameters.averagingWindow;
-
-        forceProductionRestart_ = true;
 
         if (inferredProductionRestart)
         {
@@ -877,11 +896,19 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                         savedState.savedStep,
                         step);
     }
-}
 
-void GaMDRuntime::writeRestartState(int64_t step)
-{
-    saveRestartState(step);
+    // 两种续跑都要分别确认文本末行；一份文件完整不代表另一份也完整。
+    if (checkpointContinuation)
+    {
+        if (reconcileGaMDTextFile("gamd-reweight.dat", 9, savedState.savedStep, diagnostics_.logger()))
+        {
+            retainedReweightStep_ = savedState.savedStep;
+        }
+        if (reconcileGaMDTextFile("gamd-para.dat", 17, savedState.savedStep, diagnostics_.logger()))
+        {
+            retainedParameterStep_ = savedState.savedStep;
+        }
+    }
 }
 
 GaMDRuntime::~GaMDRuntime()
@@ -903,11 +930,6 @@ void GaMDRuntime::closeOutputFiles()
     {
         GMX_THROW(FileIOError("Failed to close gamd-para.dat."));
     }
-}
-
-bool GaMDRuntime::suppressTextOutputForStep(int64_t step) const
-{
-    return (suppressTextOutputStep_ == step);
 }
 
 namespace
@@ -956,15 +978,15 @@ void GaMDRuntime::writeParameterLine(int64_t step, bool flushOutput)
         return;
     }
 
-    if (suppressTextOutputForStep(step))
+    if (step == retainedParameterStep_)
     {
         return;
     }
 
     FILE* fp = openGaMDTextOutput(&parameterFile_, "gamd-para.dat", c_parameterFileHeader);
 
-    const bool hasP = (parameters_.boostType == 1 || parameters_.boostType == 3);
-    const bool hasD = (parameters_.boostType == 2 || parameters_.boostType == 3);
+    const bool hasP = gaMDUsesPotentialBoost(parameters_.boostType);
+    const bool hasD = gaMDUsesDihedralBoost(parameters_.boostType);
 
     if (std::fprintf(fp,
                      "%10" PRId64 " %12" PRId64 " %6d",
@@ -1001,7 +1023,7 @@ void GaMDRuntime::writeReweightRecord(int64_t step, const GaMDStepResult& record
         return;
     }
 
-    if (suppressTextOutputForStep(step))
+    if (step == retainedReweightStep_)
     {
         return;
     }
@@ -1030,7 +1052,7 @@ void GaMDRuntime::writeReweightRecord(int64_t step, const GaMDStepResult& record
                      potentialBoostKcal,
                      dihedralBoostKcal)
                 < 0
-        || (flushOutput && std::fflush(fp) != 0))
+        || (flushOutput && std::fflush(fp) != 0) || std::ferror(fp) != 0)
     {
         GMX_THROW(FileIOError(formatString(
                 "Failed to write or flush gamd-reweight.dat at step %" PRId64 ".", step)));

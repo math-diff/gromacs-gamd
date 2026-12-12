@@ -123,14 +123,28 @@ variables described below.
 columns are separate contributions and must be combined when a total bias is
 needed for reweighting.
 
-The runtime preserves ``gamd-restart.dat`` versions 1--3 and the current
-version-3 writer. It rejects duplicate/unknown fields, trailing non-comment
-content, invalid values, and a version-3 record without ``production_restart``.
+The reader accepts versions 1--4. Production and preparation snapshots still
+use version 3. Statistics stages write version 4: the statistics include the
+saved step, while ``replay_bias`` records the thresholds and force constants
+used to compute its forces. Continuing from the matching checkpoint reuses
+those parameters without counting the sample twice. Starting production with
+``irest_gamd=1`` uses the updated statistics directly. A version-4 snapshot
+requires a reader that understands this field.
+
+Older step-start snapshots cannot supply a missing final sample. To finish
+training from such a file, continue the original run with its matching
+checkpoint and ``irest_gamd=0`` through the first production step before
+exporting the resulting restart. The parser rejects duplicate or unknown
+fields, trailing non-comment tokens, invalid values and missing required fields.
 Each candidate is parsed into a complete snapshot before selection; a malformed
 current file can only be replaced by a validated backup matching the checkpoint.
 A valid matching current file does not depend on an unused older backup.
-Parameters, statistics, window state, and saved step are validated before use. Text output is reconciled to the checkpoint without
-replaying duplicate rows. Counters and their text formatting are 64 bit.
+The reader validates parameters, statistics, window state and saved step.
+It reconciles each text file independently, retaining valid rows and
+regenerating a missing or torn row when the saved step is replayed.
+Stage exports preserve the snapshot paired with the latest native checkpoint
+in ``gamd-restart-prev.dat`` until the next checkpoint replaces it.
+Counters and their text formatting are 64 bit.
 Reconciliation checks the stream error state as well as flushing and syncing;
 a failed write stops replacement and preserves the original output file.
 
@@ -140,6 +154,13 @@ numbers or configured ``reweight_nst`` / ``para_nst`` cadence.
 The fixed batch capacity is 4096 samples. A full batch forces host staging
 before another deferred sample is recorded, including during CUDA Graph replay.
 This also applies when ``nstenergy`` and ``nstlog`` exceed the batch capacity.
+Thermostat sampling and center-of-mass removal follow ``nsttcouple`` and
+``nstcomm``, not the file output intervals. The first step after restart
+or exchange refreshes the half-step kinetic history. Deferred NPT enthalpy
+uses the completed total energy and the reference-pressure pV for each box.
+Trajectory output waits for the GPU update that produced the requested
+coordinates and velocities. This wait does not force a flush of the energy
+batch. Match the trajectory and bias records using their common step numbers.
 
 Supported execution
 -------------------
@@ -147,7 +168,9 @@ Supported execution
 Unsupported configurations are rejected once, before dynamics. All GaMD
 execution modes require ``integrator = md``, ``nstcalcenergy = 1`` (the bias
 uses the raw energies of the current step), and one PP rank without domain
-decomposition; MTS and ``mdrun -rerun`` are rejected. CPU update does not
+decomposition. Shell relaxation and flexible constraints require multiple
+force evaluations per step and are unsupported. MTS and ``mdrun -rerun``
+are rejected. CPU update does not
 provide a distributed GaMD energy/force reduction. The CPU reference path is
 selected with ``-update cpu``. Single-rank CPU runs may still use the engine's
 DD-style atom ordering; their local periodic-boundary information and atom
@@ -165,6 +188,13 @@ the current corrected virial and required globals; eligible intervening steps
 retain the resident/CUDA Graph path. Other builds/workloads are not implied to
 be supported.
 
+If a contribution to the potential is computed on the host (for example a
+dispersion correction, an umbrella potential, or the uniform-background
+correction for non-neutral PME), GPU update remains enabled.
+The complete host energy determines the weights for both the force correction
+and the virial. Those steps require host staging and cannot defer samples or
+replay the GPU graph.
+
 Diagnostic configuration
 ------------------------
 
@@ -176,7 +206,12 @@ diagnostics; production mode selection remains automatic. All diagnostic
 variables, including ``GMX_GAMD_GPU_DIH_SHADOW`` and
 ``GMX_GAMD_GPU_ENERGY_SHADOW``, are read once when ``mdrun`` starts. With
 ``-update cpu`` the GPU dihedral shadow does not support DD-style atom ordering
-or virtual sites; such runs stop before dynamics.
+or virtual sites; such runs stop before dynamics. The energy shadow requires
+GPU bonded forces, full GPU PME on the PP rank and no host-only energy terms.
+For a mixed workload, leave the energy shadow unset; the dihedral and force
+comparisons remain available. With CPU update and GPU bonded forces, the
+one-time force comparison waits for the first step that actually changes the
+force weights. An unbiased preparation step does not consume this check.
 
 GaMD information messages and successful CPU/GPU shadow comparisons use the
 standard simulation logger. With ``-deffnm run`` they are recorded in

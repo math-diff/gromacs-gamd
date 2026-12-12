@@ -52,12 +52,24 @@ namespace gmx
 struct GaMDBiasParameters;
 struct GaMDForceOverrides;
 
-/*! \brief Evaluates production GaMD scales from device raw energies.
- *
- * Double precision is intentionally confined to this scalar-only kernel so
- * that force-producing CUDA kernels remain single precision.
- */
-void launchGamdProductionScaleKernel(DeviceBuffer<float>       gamdState,
+/*! \brief Device inputs and outputs for one scalar bias evaluation. */
+struct GaMDBiasBuffers
+{
+    const float* lennardJones;       //!< Short-range Lennard-Jones energy.
+    const float* electrostatic;      //!< Short-range electrostatic energy.
+    const float* reciprocal;         //!< PME energy followed by its virial.
+    const float* listed;             //!< Listed terms indexed by interaction type.
+    float*       state;              //!< Energies, force weights and boosts.
+    const float* shortRangeVirial;   //!< Short-range force virial.
+    const float* dihedralVirial;     //!< Dihedral virial before correction.
+    int*         historyCount;       //!< Null on steps without a deferred record.
+    int          historyCapacity;    //!< Maximum number of records.
+    float*       energyHistory;      //!< Per-step interaction energies.
+    float*       forceVirialHistory; //!< Corrected force virials in the same order.
+};
+
+//! Reduce energies, evaluate the bias and optionally save the paired history sample.
+void launchGamdProductionScaleKernel(const GaMDBiasBuffers&    buffers,
                                      const GaMDBiasParameters& parameters,
                                      const GaMDForceOverrides& forceOverrides,
                                      const DeviceStream&       deviceStream);

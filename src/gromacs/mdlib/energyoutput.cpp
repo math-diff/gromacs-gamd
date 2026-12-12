@@ -885,7 +885,7 @@ void EnergyOutput::addDataAtEnergyStep(bool                    bDoDHDL,
 {
     int  j, k, kk, n, gid;
     real crmsd[2], tmp6[6];
-    real bs[tricl_boxs_nm.size()], vol, dens, enthalpy;
+    real bs[tricl_boxs_nm.size()], vol, dens;
     real eee[static_cast<int>(NonBondedEnergyTerms::Count)];
     gmx::EnumerationArray<FreeEnergyPerturbationCouplingType, double> store_dhdl;
     real                                                              store_energy = 0;
@@ -940,8 +940,16 @@ void EnergyOutput::addDataAtEnergyStep(bool                    bDoDHDL,
             pv = vol * ref_p_ / gmx::c_presfac;
 
             add_ebin(ebin_, ipv_, 1, &pv, bSum);
-            enthalpy = pv + enerd->term[F_ETOT];
-            add_ebin(ebin_, ienthalpy_, 1, &enthalpy, bSum);
+            if (deferGpuSample)
+            {
+                // 此时总能量尚未回传，先保存本步盒子对应的 pV。
+                deferredEnthalpy_.push_back(pv);
+            }
+            else
+            {
+                const real enthalpy = pv + enerd->term[F_ETOT];
+                add_ebin(ebin_, ienthalpy_, 1, &enthalpy, bSum);
+            }
         }
     }
     if (bPres_ && !deferGpuSample)
@@ -1251,7 +1259,10 @@ void EnergyOutput::completeDeferredGpuSamples(
 
     // 动能和温度先写回延后的能量样本，再补维里和压力，最后整体记账能量；顺序不能交换。
     completeDeferredGpuKineticSamples(kineticTensorSamples, temperatures, groupTemperatures);
-    completeDeferredGpuVirialSamples(totalVirials, pressures, scalarPressures, surfaceTensions);
+    if (bPres_)
+    {
+        completeDeferredGpuVirialSamples(totalVirials, pressures, scalarPressures, surfaceTensions);
+    }
     completeDeferredGpuEnergySamples(energySamples);
 }
 
@@ -1274,6 +1285,18 @@ void EnergyOutput::completeDeferredGpuEnergySamples(gmx::ArrayRef<const std::arr
 
     add_ebin_indexed_deferred(
             ebin_, ie_, gmx::ArrayRef<bool>(bEner_), completedSamples, deviceEnergySamples.ssize());
+    if (bDynBox_ && bDiagPres_)
+    {
+        // 必须等势能和动能都已经更新，才能用同一步的总能量补全焓。
+        GMX_RELEASE_ASSERT(deferredEnthalpy_.size() == deviceEnergySamples.size(),
+                           "Each deferred enthalpy needs one matching energy sample");
+        for (gmx::Index sample = 0; sample < deviceEnergySamples.ssize(); ++sample)
+        {
+            deferredEnthalpy_[sample] += completedSamples[sample * F_NRE + F_ETOT];
+        }
+        add_ebin_deferred(ebin_, ienthalpy_, 1, deferredEnthalpy_, deviceEnergySamples.ssize());
+        deferredEnthalpy_.clear();
+    }
     if (conservedEnergyTracker_)
     {
         // 与逐步路径相同：有守恒能量项就记守恒能量，否则记总能量。

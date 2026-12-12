@@ -115,7 +115,7 @@ public:
                                    StatePropagatorDataGpu* stateGpu,
                                    GaMDGpuExecutor*        gpuExecutor,
                                    GaMDDiagnostics*        diagnostics);
-    //! Keeps the raw CPU forces until the one-time correction comparison has run.
+    //! Captures the first non-identity correction, independently of dihedral snapshots.
     void captureBeforeCpuCorrection(ArrayRef<const RVec> forces);
     /*! \brief Compares the CPU-path dihedral and corrected forces with the device once each.
      *

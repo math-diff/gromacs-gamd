@@ -456,8 +456,7 @@ static bool set_chargesum(FILE* log, t_forcerec* fr, const gmx_mtop_t& mtop)
         }
     }
 
-    /* A cut-off of 1e-4 is used to catch rounding errors due to ascii input */
-    return (std::abs(fr->qsum[0]) > 1e-4 || std::abs(fr->qsum[1]) > 1e-4);
+    return fr->hasNetCharge();
 }
 
 /*!\brief If there's bonded interactions of type \c ftype1 or \c

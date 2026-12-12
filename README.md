@@ -175,6 +175,13 @@ CUDA Graph eligibility enabled automatically for GPU-resident GaMD.
 ```
 
 
+With host-only energy terms (for example `DispCorr = EnerPres`, an umbrella
+potential, or the PME background correction for a system with net charge),
+the GPU still updates coordinates. The host computes
+the force weights from the complete potential every step. These steps do
+not use deferred energy output or CUDA Graph replay. Leave
+`GMX_GAMD_GPU_ENERGY_SHADOW` unset in this case.
+
 ## GaMD modes and stages
 
 ### Boost modes
@@ -251,6 +258,13 @@ appropriate for the simulated system. On a pressure-coupling step, the current
 GaMD-corrected virial is staged for C-rescale; CUDA Graph replay continues on
 eligible intervening steps.
 
+The GPU path stages data for thermostat sampling and center-of-mass removal
+at their configured intervals, independently of `nstlog` and `nstenergy`.
+Changing the output frequency does not change when these operations run.
+Coordinate and velocity output waits for the corresponding GPU update,
+even when energy reporting is deferred. Match trajectory frames to
+`gamd-reweight.dat` by step number, using steps present in both files.
+
 ## Restart and continuation
 
 GaMD files use fixed names in the current working directory. Use a separate
@@ -278,6 +292,14 @@ gmx mdrun \
 Do not manually concatenate `gamd-reweight.dat` or `gamd-para.dat`. The restart
 loader reconciles those files with the saved GaMD step and prevents duplicate
 rows after continuation.
+
+For GPU-resident continuation, the engine can recover a stale half-step
+kinetic energy from checkpoint velocities. If the preceding step removed
+center-of-mass motion or rescaled the box, it keeps the saved kinetic tensor
+because it was sampled before those operations. Previously written trajectory
+frames are unchanged. For runs made before the graph output synchronization
+fix, verify frames written between host updates before using them for
+reweighting. A constant shift of the frame numbers cannot correct variable lag.
 
 ### Start a new production segment from trained GaMD statistics
 
@@ -307,12 +329,22 @@ The boost mode, threshold formulations, and sigma values must match the restart
 state. Do not copy old `gamd-reweight.dat` or `gamd-para.dat` into a new
 production directory unless they belong to the same checkpoint continuation.
 
+For an adaptive run ending exactly at `ntcmd + nteb`, use the version-4
+snapshot written by this build. It contains the final sample and the bias
+needed to replay that step during a checkpoint continuation. Older executables
+that only understand versions 1–3 cannot read it. Production and preparation
+snapshots are still version 3.
+
+If the old executable stopped at that boundary, continue from the matching
+checkpoint with `irest_gamd 0` for at least one more step before transferring
+the parameters. This finishes the last update missing from a step-start file.
+
 ### Restart files
 
 | File | Purpose |
 | --- | --- |
 | `gamd-restart.dat` | Current committed GaMD statistics and parameters |
-| `gamd-restart-prev.dat` | Previous committed state, used if checkpoint and GaMD replacement were interrupted between commits |
+| `gamd-restart-prev.dat` | Backup for checkpoint recovery; intermediate stage exports preserve the matching snapshot |
 | `gamd-restart.dat.tmp` | Temporary file used during atomic replacement; it is not the primary restart input |
 
 Keep `gamd-restart.dat` and `gamd-restart-prev.dat` with the matching `.cpt`
@@ -338,7 +370,8 @@ The GaMD-specific filenames are fixed and are not renamed by `-deffnm`.
   supported by the validated path.
 - GPU-update GaMD requires `-nb gpu -pme gpu -bonded gpu -update gpu`.
 - Corrected force trajectory output is unavailable, so `nstfout` must be zero.
-- C-rescale isotropic and semiisotropic are the only supported NPT modes.
+- GPU update supports isotropic and semiisotropic C-rescale for NPT.
+- Shell relaxation and flexible constraints are not supported with GaMD.
 - The resident kinetic-history implementation supports at most two
   temperature-coupling groups.
 

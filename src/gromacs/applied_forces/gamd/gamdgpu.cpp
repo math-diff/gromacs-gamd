@@ -159,8 +159,6 @@ GaMDGpuExecutor::Impl::~Impl()
     freeDeviceBuffer(&d_updateConstraintVirialHistory_);
     freeDeviceBuffer(&d_updateConstraintVirialHistoryCount_);
     freeDeviceBuffer(&d_updateCurrentHalfKinetic_);
-    freeDeviceBuffer(&d_updatePreviousHalfKinetic_);
-    freeDeviceBuffer(&d_updateGroupHalfKineticTensor_);
     freeDeviceBuffer(&d_updateKineticHistory_);
     freeDeviceBuffer(&d_updateKineticHistoryCount_);
 }
@@ -183,23 +181,18 @@ void GaMDGpuExecutor::Impl::initializeUpdateHistory(const int           numTempe
     // 固定容量覆盖两次 host staging 之间的生产步，避免普通步重新分配和同步。
     allocateDeviceBuffer(&d_updateConstraintVirialHistory_, sc_historyCapacity * DIM * DIM, deviceContext_);
     allocateDeviceBuffer(&d_updateConstraintVirialHistoryCount_, 1, deviceContext_);
-    allocateDeviceBuffer(&d_updateCurrentHalfKinetic_, 6 + updateNumTemperatureGroups_, deviceContext_);
-    allocateDeviceBuffer(&d_updatePreviousHalfKinetic_, 6 + updateNumTemperatureGroups_, deviceContext_);
-    allocateDeviceBuffer(
-            &d_updateGroupHalfKineticTensor_, updateNumTemperatureGroups_ * DIM * DIM, deviceContext_);
-    allocateDeviceBuffer(&d_updateKineticHistory_,
-                         sc_historyCapacity * (DIM * DIM + updateNumTemperatureGroups_),
-                         deviceContext_);
+    // 每组只归约对称张量的六个分量。历史最前面另留一个槽，传递相邻步共用的半步。
+    const int kineticHistorySize = (sc_historyCapacity + 1) * numTemperatureGroups * DIM * DIM;
+    allocateDeviceBuffer(&d_updateCurrentHalfKinetic_, 6 * numTemperatureGroups, deviceContext_);
+    allocateDeviceBuffer(&d_updateKineticHistory_, kineticHistorySize, deviceContext_);
     allocateDeviceBuffer(&d_updateKineticHistoryCount_, 1, deviceContext_);
 
     clearDeviceBufferAsync(&d_updateConstraintVirialHistoryCount_, 0, 1, *updateStream_);
-    clearDeviceBufferAsync(&d_updatePreviousHalfKinetic_, 0, 6 + updateNumTemperatureGroups_, *updateStream_);
     clearDeviceBufferAsync(&d_updateKineticHistoryCount_, 0, 1, *updateStream_);
 
     h_updateConstraintVirialHistory_.resize(sc_historyCapacity * DIM * DIM);
     h_updateConstraintVirialHistoryCount_.resize(1);
-    h_updateKineticHistory_.resize(sc_historyCapacity * (DIM * DIM + updateNumTemperatureGroups_));
-    h_updatePreviousHalfKinetic_.resize(updateNumTemperatureGroups_ * DIM * DIM);
+    h_updateKineticHistory_.resize(kineticHistorySize);
     h_updateKineticHistoryCount_.resize(1);
 }
 
@@ -295,29 +288,42 @@ GaMDKineticEnergyHistory GaMDGpuExecutor::Impl::takeUpdateKineticEnergyHistory()
     GMX_RELEASE_ASSERT(sampleCount <= sc_historyCapacity,
                        "GaMD deferred kinetic history exceeded its fixed capacity");
     GaMDKineticEnergyHistory history;
-    history.numGroups = updateNumTemperatureGroups_;
     if (sampleCount == 0)
     {
         return history;
     }
 
-    const int historyStride = DIM * DIM + updateNumTemperatureGroups_;
+    const int historyStride = DIM * DIM * updateNumTemperatureGroups_;
     copyFromDeviceBuffer(h_updateKineticHistory_.data(),
                          &d_updateKineticHistory_,
                          0,
-                         sampleCount * historyStride,
+                         (sampleCount + 1) * historyStride,
                          *updateStream_,
                          GpuApiCallBehavior::Sync,
                          nullptr);
+    // 整步温度、压力和重启状态都取自同一批分组张量，避免另起一个核重新计算。
+    const float* halfStep = h_updateKineticHistory_.data();
+    history.lastStep.resize(updateNumTemperatureGroups_);
     history.totalTensors.resize(sampleCount);
-    history.groupKineticEnergies.resize(sampleCount * updateNumTemperatureGroups_);
+    history.groupKineticEnergies.reserve(sampleCount * updateNumTemperatureGroups_);
     for (int sample = 0; sample < sampleCount; ++sample)
     {
-        const float* source = h_updateKineticHistory_.data() + sample * historyStride;
-        std::copy_n(source, DIM * DIM, history.totalTensors[sample].begin());
-        std::copy_n(source + DIM * DIM,
-                    updateNumTemperatureGroups_,
-                    history.groupKineticEnergies.begin() + sample * updateNumTemperatureGroups_);
+        const float* fullStep = halfStep + (sample + 1) * historyStride;
+        for (int group = 0; group < updateNumTemperatureGroups_; ++group)
+        {
+            const int    offset      = group * DIM * DIM;
+            const float* groupTensor = fullStep + offset;
+            for (int component = 0; component < DIM * DIM; ++component)
+            {
+                history.totalTensors[sample][component] += groupTensor[component];
+            }
+            history.groupKineticEnergies.push_back(groupTensor[0] + groupTensor[4] + groupTensor[8]);
+            if (sample + 1 == sampleCount)
+            {
+                std::copy_n(halfStep + offset, DIM * DIM, history.lastStep[group].halfStep.begin());
+                std::copy_n(groupTensor, DIM * DIM, history.lastStep[group].fullStep.begin());
+            }
+        }
     }
     clearDeviceBufferAsync(&d_updateKineticHistoryCount_, 0, 1, *updateStream_);
     return history;
@@ -386,11 +392,18 @@ void GaMDGpuExecutor::Impl::bindListedForceBuffers(ArrayRef<const int> nbnxnAtom
                                &gamdStateForceSize_,
                                &gamdStateForceCapacity_,
                                deviceContext_);
-        reallocateDeviceBuffer(&d_gamdCorrectedForcesState_,
-                               nbnxnAtomOrder.ssize(),
-                               &gamdCorrectedForceSize_,
-                               &gamdCorrectedForceCapacity_,
-                               deviceContext_);
+        // 若本域没有可在 GPU 上计算的成键项，成键内核不会写入这些缓冲。
+        clearDeviceBufferAsync(&d_gamdDihedralForcesState_, 0, gamdStateForceSize_, deviceStream_);
+        clearDeviceBufferAsync(&d_gamdDihedralVirial_, 0, DIM * DIM, deviceStream_);
+        // 只有 CPU 更新的影子对照需要独立的修正力，GPU 更新直接修改原缓冲。
+        if (!useGpuResidentGaMD_ && gamdDihedralShadowEnabled_)
+        {
+            reallocateDeviceBuffer(&d_gamdCorrectedForcesState_,
+                                   nbnxnAtomOrder.ssize(),
+                                   &gamdCorrectedForceSize_,
+                                   &gamdCorrectedForceCapacity_,
+                                   deviceContext_);
+        }
         reallocateDeviceBuffer(&d_nbnxnAtomOrder_,
                                nbnxnAtomOrder.ssize(),
                                &nbnxnAtomOrderSize_,
@@ -482,7 +495,7 @@ void GaMDGpuExecutor::Impl::applyForceCorrectionShadow(ArrayRef<const RVec> rawF
                        deviceStream_,
                        GpuApiCallBehavior::Async,
                        nullptr);
-    launchGamdForceCorrectionShadowKernel(totalScale, dihedralCorrectionScale);
+    launchGamdForceCorrectionKernel(d_gamdCorrectedForcesState_, false, totalScale, dihedralCorrectionScale);
     copyFromDeviceBuffer(reinterpret_cast<Float3*>(correctedForces.data()),
                          &d_gamdCorrectedForcesState_,
                          0,
@@ -492,12 +505,18 @@ void GaMDGpuExecutor::Impl::applyForceCorrectionShadow(ArrayRef<const RVec> rawF
                          nullptr);
 }
 
-void GaMDGpuExecutor::Impl::applyForceCorrection(DeviceBuffer<RVec> forces, GpuEventSynchronizer* rawForcesReady)
+void GaMDGpuExecutor::Impl::applyForceCorrection(DeviceBuffer<RVec>    forces,
+                                                 GpuEventSynchronizer* rawForcesReady,
+                                                 bool                  useDeviceScale,
+                                                 real                  totalScale,
+                                                 real                  dihedralCorrectionScale)
 {
     GMX_ASSERT(useGpuResidentGaMD_, "GaMD GPU force correction requested while disabled");
     GMX_ASSERT(forces != nullptr && rawForcesReady != nullptr,
                "GaMD GPU force correction requires forces and a dependency event");
-    launchGamdForceCorrectionKernel(forces, rawForcesReady);
+    rawForcesReady->enqueueWaitEvent(deviceStream_);
+    launchGamdForceCorrectionKernel(forces, useDeviceScale, totalScale, dihedralCorrectionScale);
+    gamdForcesReadyEvent_->markEvent(deviceStream_);
 }
 
 GpuEventSynchronizer* GaMDGpuExecutor::Impl::forcesReadyEvent()
@@ -575,6 +594,10 @@ void GaMDGpuExecutor::setPbc(const PbcAiuc& pbcAiuc)
 
 GaMDBondedDeviceBuffers GaMDGpuExecutor::prepareBondedForceAccumulation()
 {
+    if (!dihedralForcesNeeded_)
+    {
+        return {};
+    }
     return impl_->prepareBondedForceAccumulation();
 }
 
@@ -614,11 +637,11 @@ GaMDHistoryBatch GaMDGpuExecutor::Impl::takeHistory()
     history.constraintVirials = takeUpdateConstraintVirialHistory();
     history.kineticEnergy     = takeUpdateKineticEnergyHistory();
     const Index sampleCount   = ssize(history.energySamples);
-    GMX_RELEASE_ASSERT(ssize(history.forceVirials) == sampleCount && ssize(history.constraintVirials) == sampleCount
+    GMX_RELEASE_ASSERT(ssize(history.constraintVirials) == sampleCount
                                && ssize(history.kineticEnergy.totalTensors) == sampleCount,
                        "Deferred GaMD energy, virial, and kinetic sample counts must match");
     GMX_RELEASE_ASSERT(history.kineticEnergy.groupKineticEnergies.size()
-                               == sampleCount * history.kineticEnergy.numGroups,
+                               == sampleCount * updateNumTemperatureGroups_,
                        "Deferred GaMD kinetic samples must include every temperature group");
     return history;
 }
@@ -626,11 +649,6 @@ GaMDHistoryBatch GaMDGpuExecutor::Impl::takeHistory()
 GaMDHistoryBatch GaMDGpuExecutor::takeHistory()
 {
     return impl_->takeHistory();
-}
-
-void GaMDGpuExecutor::recordForceVirialSample()
-{
-    impl_->recordForceVirialSample();
 }
 
 void GaMDGpuExecutor::initializeUpdateHistory(const int numTemperatureGroups, const DeviceStream& updateStream)
@@ -657,11 +675,6 @@ void GaMDGpuExecutor::recordConstraintVirial(DeviceBuffer<float> lincsVirial,
 void GaMDGpuExecutor::recordKineticEnergy(const bool recordSample)
 {
     impl_->recordKineticEnergy(recordSample);
-}
-
-std::vector<std::array<real, DIM * DIM>> GaMDGpuExecutor::previousHalfStepKineticEnergy()
-{
-    return impl_->previousHalfStepKineticEnergy();
 }
 
 void GaMDGpuExecutor::copyDihedralForces(ArrayRef<RVec> forces)
@@ -692,9 +705,13 @@ void GaMDGpuExecutor::applyForceCorrectionShadow(ArrayRef<const RVec> rawForces,
     impl_->applyForceCorrectionShadow(rawForces, totalScale, dihedralCorrectionScale, correctedForces);
 }
 
-void GaMDGpuExecutor::applyForceCorrection(DeviceBuffer<RVec> forces, GpuEventSynchronizer* rawForcesReady)
+void GaMDGpuExecutor::applyForceCorrection(DeviceBuffer<RVec>    forces,
+                                           GpuEventSynchronizer* rawForcesReady,
+                                           bool                  useDeviceScale,
+                                           real                  totalScale,
+                                           real                  dihedralCorrectionScale)
 {
-    impl_->applyForceCorrection(forces, rawForcesReady);
+    impl_->applyForceCorrection(forces, rawForcesReady, useDeviceScale, totalScale, dihedralCorrectionScale);
 }
 
 GpuEventSynchronizer* GaMDGpuExecutor::forcesReadyEvent()

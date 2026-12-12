@@ -65,6 +65,7 @@
 #include "gromacs/applied_forces/gamd/gamdmdmodule.h"
 #include "gromacs/applied_forces/gamd/gamdruntime.h"
 #include "gromacs/mdrunutility/mdmodulesnotifiers.h"
+#include "gromacs/mdtypes/forcerec.h"
 #include "gromacs/mdtypes/inputrec.h"
 #include "gromacs/utility/exceptions.h"
 #include "gromacs/utility/gmxassert.h"
@@ -212,6 +213,18 @@ void writeGaMDProductionInput(const std::string& restartContents)
     input << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 50\nsigma0P 6.0\n";
     std::ofstream restart("gamd-restart.dat");
     restart << restartContents;
+}
+
+TEST(GaMDExecutionTest, NetChargeIgnoresRoundoffButChecksBothTopologies)
+{
+    t_forcerec forceRecord;
+    // 中性体系不应因为读入电荷的舍入误差，退回逐步主机权重计算。
+    forceRecord.qsum = { 1e-4, -1e-4 };
+    EXPECT_FALSE(forceRecord.hasNetCharge());
+    forceRecord.qsum = { -1.0, 0.0 };
+    EXPECT_TRUE(forceRecord.hasNetCharge());
+    forceRecord.qsum = { 0.0, 1.0 };
+    EXPECT_TRUE(forceRecord.hasNetCharge());
 }
 
 TEST(GaMDParameterTest, LegacyInputCommentsUseNativeTokenization)
@@ -842,10 +855,11 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     gaMDModule_->prepareStep(3);
     gaMDModule_->finalizeCurrentStep(3, 0.0, c_dihedralEnergy);
 
-    gaMDModule_->prepareStep(4);
+    // 第四步提高最大势能；续跑时必须能区分步首求力参数和步末统计量。
     gaMDModule_->setCheckpointingThisStep(true);
+    const auto originalBias = gaMDModule_->prepareStep(4).bias;
+    gaMDModule_->finalizeCurrentStep(4, 30.0, c_dihedralEnergy);
     gaMDModule_->writeRestartState(4);
-    gaMDModule_->finalizeCurrentStep(4, 0.0, c_dihedralEnergy);
     gaMDModule_->setCheckpointingThisStep(false);
 
     const Index paraRowsAfterCheckpoint     = countNumericRows("gamd-para.dat");
@@ -885,13 +899,19 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     EXPECT_GT(countNumericRows("gamd-reweight.dat"), reweightRowsAfterCheckpoint);
 
     gaMDModule_ = std::make_unique<GaMDMDModule>();
-    gaMDModule_->prepareStep(4);
-    gaMDModule_->finalizeCurrentStep(4, 0.0, c_dihedralEnergy);
+    const auto replayBias = gaMDModule_->prepareStep(4).bias;
+    EXPECT_DOUBLE_EQ(replayBias.thresholdP, originalBias.thresholdP);
+    EXPECT_DOUBLE_EQ(replayBias.kP, originalBias.kP);
+    gaMDModule_->finalizeCurrentStep(4, 30.0, c_dihedralEnergy);
+    // 重算第四步时只复原求力参数，不能往已结算的窗口中再塞一次样本。
+    gaMDModule_->writeRestartState(4);
+    const auto replayed = TextReader::readFileToString(workDir / "gamd-restart.dat");
+    EXPECT_NE(replayed.find("windowP 0 0 0\n"), std::string::npos);
+    EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(5).bias.thresholdP, 30.0);
 
     EXPECT_EQ(countNumericRows("gamd-para.dat"), paraRowsAfterCheckpoint);
     EXPECT_EQ(countNumericRows("gamd-reweight.dat"), reweightRowsAfterCheckpoint);
 
-    gaMDModule_->prepareStep(5);
     gaMDModule_->finalizeCurrentStep(5, 0.0, c_dihedralEnergy);
 
     EXPECT_EQ(countNumericRows("gamd-para.dat"), paraRowsAfterCheckpoint + 1);
@@ -904,6 +924,47 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     reweightColumns = readLastNumericColumns("gamd-reweight.dat");
     ASSERT_GT(reweightColumns.size(), 1U);
     EXPECT_EQ(reweightColumns[1], 5.0);
+}
+
+TEST_F(GaMDTest, StageExportsPreserveTheLastNativeCheckpoint)
+{
+    TestFileManager fileManager;
+    const auto      directory =
+            fileManager.getOutputTempDirectory() / TestFileManager::getTestSpecificFileNameRoot();
+    ScopedWorkingDirectory workingDirectory(directory);
+    {
+        std::ofstream input("gamd.in");
+        input << "igamd 1\niE 1\niEP 1\nntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\n"
+              << "ntave 2\nreweight_nst 1\nsigma0P 6.0\n";
+    }
+
+    // 只有第 1 步的原生检查点落盘；第 2、4 步分别自动导出阶段参数。
+    for (int step = 1; step <= 4; ++step)
+    {
+        gaMDModule_->setCheckpointingThisStep(step == 1);
+        gaMDModule_->prepareStep(step);
+        gaMDModule_->finalizeCurrentStep(step, 10.0 * step, 0.0);
+        gaMDModule_->writeRestartState(step);
+    }
+    const auto previous   = directory / "gamd-restart-prev.dat";
+    const auto current    = directory / "gamd-restart.dat";
+    const auto checkpoint = TextReader::readFileToString(previous);
+    ASSERT_NE(checkpoint.find("saved_step 1\n"), std::string::npos);
+    EXPECT_NE(TextReader::readFileToString(current).find("saved_step 4\n"), std::string::npos);
+
+    // 第 5 步的 GaMD 文件已替换，但 .cpt 尚未提交，必须能恢复第 1 步。
+    gaMDModule_->setCheckpointingThisStep(true);
+    gaMDModule_->prepareStep(5);
+    gaMDModule_->finalizeCurrentStep(5, 50.0, 0.0);
+    gaMDModule_->writeRestartState(5);
+    EXPECT_EQ(TextReader::readFileToString(previous), checkpoint);
+    gaMDModule_ = std::make_unique<GaMDMDModule>();
+    EXPECT_EQ(gaMDModule_->prepareStep(1).bias.stage, GaMDStage::ConventionalStatistics);
+    gaMDModule_->finalizeCurrentStep(1, 10.0, 0.0);
+    gaMDModule_->prepareStep(2);
+    gaMDModule_->finalizeCurrentStep(2, 20.0, 0.0);
+    gaMDModule_->writeRestartState(2);
+    EXPECT_EQ(TextReader::readFileToString(previous), checkpoint);
 }
 
 TEST_F(GaMDTest, IndependentModuleInstancesDoNotShareStepResults)
@@ -1218,19 +1279,17 @@ TEST_F(GaMDTest, IrestProductionCheckpointCanContinueWithoutDuplicateRows)
         output << "sigma0P 6.0\n";
     }
 
-    for (long step = 1; step <= 4; step++)
+    // 和实际 MD 循环一样，先决定是否写检查点，再求力、结算并保存。
+    const std::array<double, 4> energies = { 0.0, 10.0, 0.0, 30.0 };
+    for (int step = 1; step <= 4; step++)
     {
+        gaMDModule_->setCheckpointingThisStep(step == 4);
         gaMDModule_->prepareStep(step);
-        double potentialEnergy = 0.0;
-        if (step == 2)
-        {
-            potentialEnergy = 10.0;
-        }
-        gaMDModule_->finalizeCurrentStep(step, potentialEnergy, 0.0);
+        gaMDModule_->finalizeCurrentStep(step, energies[step - 1], 0.0);
+        gaMDModule_->writeRestartState(step);
     }
-    gaMDModule_->setCheckpointingThisStep(true);
-    gaMDModule_->writeRestartState(4);
-    gaMDModule_->setCheckpointingThisStep(false);
+    const auto trained = gaMDModule_->prepareStep(5).bias;
+    ASSERT_DOUBLE_EQ(trained.thresholdP, 30.0);
 
     gaMDModule_ = std::make_unique<GaMDMDModule>();
     std::filesystem::remove("gamd-para.dat");
@@ -1246,12 +1305,14 @@ TEST_F(GaMDTest, IrestProductionCheckpointCanContinueWithoutDuplicateRows)
         output << "sigma0P 6.0\n";
     }
 
-    gaMDModule_->prepareStep(0);
+    const auto production = gaMDModule_->prepareStep(0).bias;
+    EXPECT_DOUBLE_EQ(production.thresholdP, trained.thresholdP);
+    EXPECT_DOUBLE_EQ(production.kP, trained.kP);
     gaMDModule_->finalizeCurrentStep(0, 0.0, 0.0);
-    gaMDModule_->prepareStep(1);
     gaMDModule_->setCheckpointingThisStep(true);
-    gaMDModule_->writeRestartState(1);
+    gaMDModule_->prepareStep(1);
     gaMDModule_->finalizeCurrentStep(1, 0.0, 0.0);
+    gaMDModule_->writeRestartState(1);
     gaMDModule_->setCheckpointingThisStep(false);
 
     const Index paraRowsAtCheckpoint     = countNumericRows("gamd-para.dat");
@@ -1260,6 +1321,11 @@ TEST_F(GaMDTest, IrestProductionCheckpointCanContinueWithoutDuplicateRows)
     ASSERT_EQ(reweightRowsAtCheckpoint, 1U);
 
     gaMDModule_ = std::make_unique<GaMDMDModule>();
+    // 模拟旧版只写完一个文件的中断，已有完整行要保留，残缺的另一个文件要补行。
+    {
+        std::ofstream truncated("gamd-reweight.dat");
+        truncated << "# reweight\n1 1 partial\n";
+    }
     gaMDModule_->prepareStep(1);
     gaMDModule_->finalizeCurrentStep(1, 0.0, 0.0);
 
@@ -1365,6 +1431,19 @@ TEST_F(GaMDTest, RestartRejectsMalformedRecordsBeforeRestoringState)
                       std::string("production_restart 1\n").size());
     writeGaMDProductionInput(missingFlag);
     GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "requires production_restart");
+
+    // 自适应快照必须带完整且有限的原始偏置；老版本不接受新增字段。
+    std::string missingBias = c_validGaMDRestart;
+    missingBias.replace(0, std::string("version 3").size(), "version 4");
+    writeGaMDProductionInput(missingBias);
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "replay_bias");
+    writeGaMDProductionInput(missingBias + "replay_bias 1 -1 0 0\n");
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "replay_bias");
+    writeGaMDProductionInput(c_validGaMDRestart + "replay_bias 1 0 0 0\n");
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "replay_bias");
+
+    writeGaMDProductionInput(missingBias + "replay_bias 1 0 0 0\n");
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "replay_bias");
 
     std::string invalidFlag = c_validGaMDRestart;
     invalidFlag.replace(invalidFlag.find("production_restart 1"),

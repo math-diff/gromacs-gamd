@@ -125,8 +125,6 @@ GaMDHistoryBatch GaMDGpuExecutor::takeHistory()
     return {};
 }
 
-void GaMDGpuExecutor::recordForceVirialSample() {}
-
 void GaMDGpuExecutor::initializeUpdateHistory(int, const DeviceStream&) {}
 
 void GaMDGpuExecutor::bindUpdateBuffers(DeviceBuffer<Float3>,
@@ -141,11 +139,6 @@ void GaMDGpuExecutor::recordConstraintVirial(DeviceBuffer<float>, bool, DeviceBu
 
 void GaMDGpuExecutor::recordKineticEnergy(bool) {}
 
-std::vector<std::array<real, DIM * DIM>> GaMDGpuExecutor::previousHalfStepKineticEnergy()
-{
-    return {};
-}
-
 void GaMDGpuExecutor::copyDihedralForces(ArrayRef<RVec>) {}
 
 void GaMDGpuExecutor::copyDihedralVirial(tensor) {}
@@ -158,7 +151,9 @@ void GaMDGpuExecutor::applyForceCorrectionShadow(ArrayRef<const RVec>, real, rea
 {
 }
 
-void GaMDGpuExecutor::applyForceCorrection(DeviceBuffer<RVec>, GpuEventSynchronizer*) {}
+void GaMDGpuExecutor::applyForceCorrection(DeviceBuffer<RVec>, GpuEventSynchronizer*, bool, real, real)
+{
+}
 
 GpuEventSynchronizer* GaMDGpuExecutor::forcesReadyEvent()
 {

@@ -1663,6 +1663,18 @@ int Mdrunner::mdrunner()
                                                               canUseDirectGpuComm,
                                                               useGpuPmeDecomposition);
 
+    // 能量影子需要本 rank 的两组 GPU 缓冲；CPU 更新本身不要求它们。
+    if (runScheduleWork.simulationWork.useGaMD()
+        && mdModules_->gaMDModule()->diagnostics().gpuEnergyShadowRequested()
+        && (!runScheduleWork.simulationWork.useGpuBonded
+            || !runScheduleWork.simulationWork.haveGpuPmeOnPpRank()
+            || !runScheduleWork.simulationWork.useGpuPmeFft))
+    {
+        GMX_THROW(
+                InconsistentInputError("GMX_GAMD_GPU_ENERGY_SHADOW requires GPU bonded forces and "
+                                       "full GPU PME on the PP rank."));
+    }
+
     if (GMX_LIB_MPI && deviceInfo
         && (runScheduleWork.simulationWork.useGpuDirectCommunication
             || runScheduleWork.simulationWork.useGpuPmeDecomposition

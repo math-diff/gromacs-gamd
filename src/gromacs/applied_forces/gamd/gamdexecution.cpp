@@ -175,8 +175,12 @@ void applyGaMDGpuForceCorrection(int64_t                       step,
                                            gpuExecutor,
                                            module.diagnostics().logger());
     }
-    // 设备修正读取设备上的偏置状态，主机算出的缩放只用于上面的维里和影子对照。
-    gpuExecutor->applyForceCorrection(forceRecord->stateGpu->getForces(), rawForcesReady);
+    // 有主机独有的能量时，力、维里和文本输出使用同一对权重。
+    gpuExecutor->applyForceCorrection(forceRecord->stateGpu->getForces(),
+                                      rawForcesReady,
+                                      !stepWork.useHostGaMDWeights,
+                                      totalScale,
+                                      dihedralCorrectionScale);
     if (shadow != nullptr)
     {
         shadow->compareAfterGpuCorrection(
@@ -214,7 +218,8 @@ void applyGaMDCpuForceCorrection(const t_commrec&              communicationReco
     {
         shadow = module.forceShadow();
     }
-    if (shadow != nullptr)
+    // 预备阶段不改变力，等到第一次真正修正时再保留原始力做对照。
+    if (shadow != nullptr && (totalScale != 1.0_real || dihedralCorrectionScale != 0.0_real))
     {
         shadow->captureBeforeCpuCorrection(forces);
     }

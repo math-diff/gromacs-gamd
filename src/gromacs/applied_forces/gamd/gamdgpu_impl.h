@@ -108,8 +108,6 @@ public:
     GaMDStepResult energyDiagnostics();
     //! \copydoc GaMDGpuExecutor::takeHistory
     GaMDHistoryBatch takeHistory();
-    //! \copydoc GaMDGpuExecutor::recordForceVirialSample
-    void recordForceVirialSample();
 
     //! \copydoc GaMDGpuExecutor::initializeUpdateHistory
     void initializeUpdateHistory(int numTemperatureGroups, const DeviceStream& updateStream);
@@ -125,8 +123,6 @@ public:
                                 real                scaleFactor);
     //! \copydoc GaMDGpuExecutor::recordKineticEnergy
     void recordKineticEnergy(bool recordSample);
-    //! \copydoc GaMDGpuExecutor::previousHalfStepKineticEnergy
-    std::vector<std::array<real, DIM * DIM>> previousHalfStepKineticEnergy();
 
     //! \copydoc GaMDGpuExecutor::copyDihedralForces
     void copyDihedralForces(ArrayRef<RVec> forces);
@@ -143,19 +139,24 @@ public:
                                     real                 dihedralCorrectionScale,
                                     ArrayRef<RVec>       correctedForces);
     //! \copydoc GaMDGpuExecutor::applyForceCorrection
-    void applyForceCorrection(DeviceBuffer<RVec> forces, GpuEventSynchronizer* rawForcesReady);
+    void applyForceCorrection(DeviceBuffer<RVec>    forces,
+                              GpuEventSynchronizer* rawForcesReady,
+                              bool                  useDeviceScale,
+                              real                  totalScale,
+                              real                  dihedralCorrectionScale);
     //! \copydoc GaMDGpuExecutor::forcesReadyEvent
     GpuEventSynchronizer* forcesReadyEvent();
 
-    //! Queues correction of the diagnostic copy of CPU forces.
-    void launchGamdForceCorrectionShadowKernel(real totalScale, real dihedralCorrectionScale);
     //! Queues direct and shift-force virial reduction into the selected tensor.
     void launchGamdVirialReductionKernel(DeviceBuffer<Float3> forces,
                                          DeviceBuffer<Float3> shiftForces,
                                          DeviceBuffer<float>* virial,
                                          const char*          kernelName);
-    //! Queues live correction with the device bias state after the raw-force dependency event.
-    void launchGamdForceCorrectionKernel(DeviceBuffer<Float3> forces, GpuEventSynchronizer* rawForcesReady);
+    //! Correct the live buffer or the diagnostic copy with the selected weights.
+    void launchGamdForceCorrectionKernel(DeviceBuffer<Float3> forces,
+                                         bool                 useDeviceScale,
+                                         real                 totalScale,
+                                         real                 dihedralCorrectionScale);
 
 private:
     std::vector<std::array<real, F_NRE>>     takeGamdEnergyHistory();
@@ -224,8 +225,7 @@ private:
     DeviceBuffer<float>          d_updateConstraintVirialHistory_      = nullptr;
     DeviceBuffer<int>            d_updateConstraintVirialHistoryCount_ = nullptr;
     DeviceBuffer<float>          d_updateCurrentHalfKinetic_           = nullptr;
-    DeviceBuffer<float>          d_updatePreviousHalfKinetic_          = nullptr;
-    DeviceBuffer<float>          d_updateGroupHalfKineticTensor_       = nullptr;
+    // 第 0 槽保存各组的最近半步，后面每槽保存一个延后步的各组整步张量。
     DeviceBuffer<float>          d_updateKineticHistory_               = nullptr;
     DeviceBuffer<int>            d_updateKineticHistoryCount_          = nullptr;
     HostVector<float>            h_updateConstraintVirialHistory_      = {
@@ -239,9 +239,6 @@ private:
     HostVector<float> h_updateKineticHistory_      = { {},
                                                        gmx::HostAllocationPolicy(
                                                           gmx::PinningPolicy::PinnedIfSupported) };
-    HostVector<float> h_updatePreviousHalfKinetic_ = { {},
-                                                       gmx::HostAllocationPolicy(
-                                                               gmx::PinningPolicy::PinnedIfSupported) };
     HostVector<int>   h_updateKineticHistoryCount_ = { {},
                                                        gmx::HostAllocationPolicy(
                                                              gmx::PinningPolicy::PinnedIfSupported) };

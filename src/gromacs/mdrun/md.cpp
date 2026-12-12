@@ -380,6 +380,12 @@ void gmx::LegacySimulator::do_md()
                                                 haveDDAtomOrdering(*cr_),
                                                 useGpuForPme || useGpuForBufferOps);
 
+    // 壳层弛豫在同一步反复试探坐标，不能复用只记一次的 GaMD 偏置。
+    if (shellfc != nullptr && simulationWork.useGaMD())
+    {
+        gmx_fatal(FARGS, "GaMD does not support shell relaxation or flexible constraints.");
+    }
+
     {
         double io = compute_io(ir, topGlobal_.natoms, *groups, energyOutput.numEnergyTerms(), 1);
         if ((io > 2000) && MAIN(cr_))
@@ -652,6 +658,17 @@ void gmx::LegacySimulator::do_md()
     {
         gmx_bcast(sizeof(hasReadEkinState), &hasReadEkinState, cr_->mpi_comm_mygroup);
     }
+    // 旧版常驻路径可能在回传动能前就写了检查点。若上一步采样后没有再改速度，
+    // 让原生初始化从检查点速度重算；去质心或变盒之后必须保留采样时的张量。
+    if (hasReadEkinState && simulationWork.useGpuResidentGaMD() && ir->init_step > 0)
+    {
+        const int64_t previousStep = ir->init_step - 1;
+        const bool    removedCOM =
+                ir->comm_mode != ComRemovalAlgorithm::No && do_per_step(previousStep, ir->nstcomm);
+        const bool scaledBox = ir->pressureCouplingOptions.epc == PressureCoupling::CRescale
+                               && do_per_step(previousStep, ir->pressureCouplingOptions.nstpcouple);
+        hasReadEkinState = removedCOM || scaledBox;
+    }
     if (hasReadEkinState)
     {
         restore_ekinstate_from_state(cr_, ekind_, MAIN(cr_) ? &stateGlobal_->ekinstate : nullptr);
@@ -896,6 +913,7 @@ void gmx::LegacySimulator::do_md()
     const bool useCurrentStepGaMD     = simulationWork.useGaMD();
     const bool useGpuResidentGaMD     = simulationWork.useGpuResidentGaMD();
     gaMDModule_->setBufferedProductionOutputEnabled(useGpuResidentGaMD);
+    bool hostEnergyTerms = false;
     /* and stop now if we should */
     bLastStep = (bLastStep || (ir->nsteps >= 0 && step_rel > ir->nsteps));
     while (!bLastStep)
@@ -907,7 +925,8 @@ void gmx::LegacySimulator::do_md()
         {
             // This has to be here because PME load balancing is called so early.
             // TODO: Move to after all booleans are defined.
-            if (useGpuForUpdate && !bFirstStep)
+            // PME 调优只在 DD 排序时读取坐标；常驻 GaMD 不用 DD，等到下方搜索步再回传。
+            if (useGpuForUpdate && !bFirstStep && !useGpuResidentGaMD)
             {
                 stateGpu->copyCoordinatesFromGpu(state_->x, AtomLocality::Local);
                 stateGpu->waitCoordinatesReadyOnHost(AtomLocality::Local);
@@ -1003,9 +1022,12 @@ void gmx::LegacySimulator::do_md()
         // decomposition. Before computing any forces the positions of the virtual sites are recalculated.
         // This fixes a bug, #4879, which was introduced in MR !979.
         const int  c_virtualSiteVelocityUpdateInterval = 1000;
+        const bool writeCoordinates =
+                do_per_step(step, ir->nstxout) || do_per_step(step, ir->nstxout_compressed);
+        const bool writeVelocities = do_per_step(step, ir->nstvout);
         const bool needVirtualVelocitiesThisStep =
                 (virtualSites_ != nullptr)
-                && (do_per_step(step, ir->nstvout) || checkpointHandler->isCheckpointingStep()
+                && (writeVelocities || checkpointHandler->isCheckpointingStep()
                     || do_per_step(step, c_virtualSiteVelocityUpdateInterval));
 
         if (virtualSites_ != nullptr)
@@ -1119,10 +1141,9 @@ void gmx::LegacySimulator::do_md()
         clear_mat(force_vir);
 
         checkpointHandler->decideIfCheckpointingThisStep(bNS, bFirstStep, bLastStep);
-        gaMDModule_->setCheckpointingThisStep(checkpointHandler->isCheckpointingStep());
-
         if (useCurrentStepGaMD)
         {
+            gaMDModule_->setCheckpointingThisStep(checkpointHandler->isCheckpointingStep());
             const bool cRescaleCouplingThisStep =
                     ir->pressureCouplingOptions.epc == PressureCoupling::CRescale
                     && do_per_step(step, ir->pressureCouplingOptions.nstpcouple);
@@ -1189,6 +1210,22 @@ void gmx::LegacySimulator::do_md()
             }
             runScheduleWork_->domainWork = setupDomainLifetimeWorkload(
                     *ir, *fr_, pullWork_, ed ? ed->getLegacyED() : nullptr, *md, simulationWork);
+            // 主机独有的能量不在设备归约里。只在重新分配任务时决定权重来源。
+            if (useCurrentStepGaMD)
+            {
+                // 即使 PME 网格完全在 GPU 上，净电荷背景的能量和维里仍由主机计算。
+                const bool haveChargeCorrection = usingPmeOrEwald(ir->coulombtype) && fr_->hasNetCharge();
+                hostEnergyTerms = runScheduleWork_->domainWork.haveCpuLocalForceWork || haveChargeCorrection
+                                  || ir->eDispCorr != DispersionCorrectionType::No
+                                  || !simulationWork.useGpuPmeFft;
+                if (hostEnergyTerms && gaMDModule_->diagnostics().gpuEnergyShadowRequested())
+                {
+                    gmx_fatal(FARGS,
+                              "GMX_GAMD_GPU_ENERGY_SHADOW cannot compare device-only energy with "
+                              "host energy contributions. Unset it to run with complete host "
+                              "weights.");
+                }
+            }
         }
 
         const int shellfcFlags = force_flags | (mdrunOptions_.verbose ? GMX_FORCE_ENERGY : 0);
@@ -1197,20 +1234,43 @@ void gmx::LegacySimulator::do_md()
         runScheduleWork_->stepWork = setupStepWorkload(
                 legacyForceFlags, ir->mtsLevels, step, runScheduleWork_->domainWork, simulationWork);
 
+        const bool doInterSimSignal = simulationsShareState && do_per_step(step, nstSignalComm);
         if (useGpuResidentGaMD)
         {
+            runScheduleWork_->stepWork.useHostGaMDWeights = hostEnergyTerms;
+            // 搜索步已经等过更新。其余输出步只排入一次流等待，不必排空整批能量。
+            runScheduleWork_->stepWork.waitForGpuUpdateBeforeOutput =
+                    usedMdGpuGraphLastStep && !bNS
+                    && (writeCoordinates || writeVelocities || checkpointHandler->isCheckpointingStep());
             const bool diagnosticHostState = gaMDModule_->gpuExecutor()->energyDiagnosticsEnabled()
                                              || gaMDModule_->gpuExecutor()->dihedralShadowEnabled();
             // 此列表在普通步和图重放时都会逐步增长，无需回传 GPU 计数来判断容量。
             const bool historyBufferIsFull =
                     deferredPressureBoxes.size() >= GaMDGpuExecutor::sc_historyCapacity;
-            const bool needHostEnergy = needEnergyAndVirial || diagnosticHostState || historyBufferIsFull
+            // 蛙跳积分在下一步缩放速度，必须先用本步的动能更新控温组。
+            const bool sampleForThermostat =
+                    ir->etc != TemperatureCoupling::No && do_per_step(step, ir->nsttcouple);
+            // 首步和副本交换后，设备没有与当前速度配对的上一半步动能。
+            const bool needHostEnergy = bFirstStep || bExchanged || sampleForThermostat || bStopCM
+                                        || doInterSimSignal || hostEnergyTerms || needEnergyAndVirial
+                                        || diagnosticHostState || historyBufferIsFull
                                         || gaMDModule_->requiresHostEnergyThisStep(step);
             runScheduleWork_->stepWork.stageGpuEnergyAndVirialToHost = needHostEnergy;
 
             if (bFirstStep)
             {
-                gaMDModule_->diagnostics().logResidentEnergy();
+                if (hostEnergyTerms)
+                {
+                    GMX_LOG(mdLog_.info)
+                            .asParagraph()
+                            .appendText(
+                                    "GaMD GPU update: computing weights on the host every step to "
+                                    "include all energy terms.");
+                }
+                else
+                {
+                    gaMDModule_->diagnostics().logResidentEnergy();
+                }
             }
         }
 
@@ -1240,9 +1300,9 @@ void gmx::LegacySimulator::do_md()
 
         if (simulationWork.useMdGpuGraph)
         {
-            // Reset graph on search step (due to changing neighbour list etc)
-            // or virial step (due to changing shifts and box).
-            if (bNS || (bCalcVir && !deferGaMDHostWork))
+            // 固定盒的 GaMD 只暂停重放来做主机统计，邻居表没变时不用重建两张图。
+            const bool fixedBoxGaMD = useGpuResidentGaMD && !inputrecDynamicBox(ir);
+            if (bNS || (!fixedBoxGaMD && bCalcVir && !deferGaMDHostWork))
             {
                 fr_->mdGraph[MdGraphEvenOrOddStep::EvenStep]->reset();
                 fr_->mdGraph[MdGraphEvenOrOddStep::OddStep]->reset();
@@ -1253,9 +1313,8 @@ void gmx::LegacySimulator::do_md()
                 bool canUseMdGpuGraphThisStep =
                         !bNS && (!bCalcVir || deferGaMDHostWork) && !doTemperatureScaling
                         && !doParrinelloRahman && (!bGStat || deferGaMDHostWork)
-                        && (!needHalfStepKineticEnergy || deferGaMDHostWork)
-                        && !do_per_step(step, ir->nstxout) && !do_per_step(step, ir->nstxout_compressed)
-                        && !do_per_step(step, ir->nstvout) && !do_per_step(step, ir->nstfout)
+                        && (!needHalfStepKineticEnergy || deferGaMDHostWork) && !writeCoordinates
+                        && !writeVelocities && !do_per_step(step, ir->nstfout)
                         && !checkpointHandler->isCheckpointingStep();
                 if (mdGraph->captureThisStep(canUseMdGpuGraphThisStep))
                 {
@@ -1457,16 +1516,14 @@ void gmx::LegacySimulator::do_md()
             // Copy coordinate from the GPU for the output/checkpointing if the update is offloaded
             // and coordinates have not already been copied for i) search or ii) CPU force tasks.
             if (useGpuForUpdate && !bNS && !runScheduleWork_->domainWork.haveCpuLocalForceWork
-                && (do_per_step(step, ir->nstxout) || do_per_step(step, ir->nstxout_compressed)
-                    || checkpointHandler->isCheckpointingStep()))
+                && (writeCoordinates || checkpointHandler->isCheckpointingStep()))
             {
                 stateGpu->copyCoordinatesFromGpu(state_->x, AtomLocality::Local);
                 stateGpu->waitCoordinatesReadyOnHost(AtomLocality::Local);
             }
             // Copy velocities if needed for the output/checkpointing.
             // NOTE: Copy on the search steps is done at the beginning of the step.
-            if (useGpuForUpdate && !bNS
-                && (do_per_step(step, ir->nstvout) || checkpointHandler->isCheckpointingStep()))
+            if (useGpuForUpdate && !bNS && (writeVelocities || checkpointHandler->isCheckpointingStep()))
             {
                 stateGpu->copyVelocitiesFromGpu(state_->v, AtomLocality::Local);
                 stateGpu->waitVelocitiesReadyOnHost(AtomLocality::Local);
@@ -1487,6 +1544,43 @@ void gmx::LegacySimulator::do_md()
                 stateGpu->copyForcesFromGpu(f.view().force(), AtomLocality::Local);
                 stateGpu->waitForcesReadyOnHost(AtomLocality::Local);
             }
+            // 先补齐延后的 EDR 和文本记录，再写 GaMD 快照，最后才允许 .cpt 提交。
+            if (useGpuResidentGaMD && !deferGaMDHostWork)
+            {
+                GaMDHistoryBatch history;
+                if (!deferredPressureBoxes.empty())
+                {
+                    history = gaMDModule_->gpuExecutor()->takeHistory();
+                    // 写检查点前先恢复上一整步和半步。单个 PP rank 的设备归约已覆盖全部原子，
+                    // 也要更新步号，否则 compute_globals 会用新半步覆盖刚恢复的值。
+                    const auto& previous = history.kineticEnergy.lastStep;
+                    GMX_RELEASE_ASSERT(previous.size() == ekind_->tcstat.size(),
+                                       "GPU and host temperature-group counts must match");
+                    for (std::size_t group = 0; group < previous.size(); ++group)
+                    {
+                        auto& groupState = ekind_->tcstat[group];
+                        std::copy_n(previous[group].halfStep.data(), DIM * DIM, groupState.ekinh[0]);
+                        std::copy_n(previous[group].fullStep.data(), DIM * DIM, groupState.ekinf[0]);
+                    }
+                    ekind_->lastComputeGlobalsStep = step - 1;
+                    bSumEkinhOld                   = FALSE;
+                    energyOutput.completeDeferredGpuSamples(history.energySamples,
+                                                            history.forceVirials,
+                                                            history.constraintVirials,
+                                                            history.kineticEnergy.totalTensors,
+                                                            history.kineticEnergy.groupKineticEnergies,
+                                                            deferredPressureBoxes);
+                }
+                gaMDModule_->writeBufferedProductionOutput(
+                        deferredGamdOutputSteps, history.energySamples, step, wallCycleCounters_);
+                deferredGamdOutputSteps.clear();
+                deferredPressureBoxes.clear();
+            }
+            if (useCurrentStepGaMD && !deferGaMDHostWork)
+            {
+                gaMDModule_->writeRestartState(step);
+            }
+
             /* Now we have the energies and forces corresponding to the
              * coordinates at time t. We must output all of this before
              * the update.
@@ -1680,9 +1774,6 @@ void gmx::LegacySimulator::do_md()
                         // so the forces are on the host and have to be copied
                         stateGpu->copyForcesToGpu(f.view().force(), AtomLocality::Local);
                     }
-                    const bool doTemperatureScaling =
-                            (ir->etc != TemperatureCoupling::No
-                             && do_per_step(step + ir->nsttcouple - 1, ir->nsttcouple));
 
                     // GPU 驻留的 GaMD 会在设备上修正力，更新要等修正做完，所以改等执行器的事件。
                     GpuEventSynchronizer* forcesReadyForUpdate = nullptr;
@@ -1694,21 +1785,6 @@ void gmx::LegacySimulator::do_md()
                     {
                         forcesReadyForUpdate = stateGpu->getLocalForcesReadyOnDeviceEvent(
                                 runScheduleWork_->stepWork, runScheduleWork_->simulationWork);
-                    }
-
-                    if (useGpuResidentGaMD && runScheduleWork_->stepWork.stageGpuEnergyAndVirialToHost
-                        && !deferredPressureBoxes.empty())
-                    {
-                        const auto previousHalfKinetic =
-                                gaMDModule_->gpuExecutor()->previousHalfStepKineticEnergy();
-                        GMX_RELEASE_ASSERT(previousHalfKinetic.size() == ekind_->tcstat.size(),
-                                           "GPU and host temperature-group counts must match");
-                        for (std::size_t group = 0; group < previousHalfKinetic.size(); ++group)
-                        {
-                            std::copy_n(previousHalfKinetic[group].data(),
-                                        DIM * DIM,
-                                        ekind_->tcstat[group].ekinh[0]);
-                        }
                     }
 
                     const bool deferConstraintVirialToHost = deferGaMDHostWork;
@@ -1866,12 +1942,12 @@ void gmx::LegacySimulator::do_md()
             const bool performHostHalfStepKinetic = needHalfStepKineticEnergy && !deferGaMDHostWork;
             // Organize to do inter-simulation signalling on steps if
             // and when algorithms require it.
-            const bool doInterSimSignal = (simulationsShareState && do_per_step(step, nstSignalComm));
 
             if (useGpuForUpdate)
             {
                 const bool coordinatesRequiredForStopCM =
-                        bStopCM && (bGStat || needHalfStepKineticEnergy || doInterSimSignal)
+                        bStopCM
+                        && (performHostGlobalReduction || performHostHalfStepKinetic || doInterSimSignal)
                         && !EI_VV(ir->eI);
 
                 // Copy coordinates when needed to stop the CM motion or for replica exchange
@@ -2075,33 +2151,13 @@ void gmx::LegacySimulator::do_md()
             {
                 const bool outputDHDL = (computeDHDL && do_per_step(step, ir->fepvals->nstdhdl));
 
-                if (useGpuResidentGaMD)
+                if (deferGaMDHostWork)
                 {
-                    if (runScheduleWork_->stepWork.stageGpuEnergyAndVirialToHost)
-                    {
-                        const GaMDHistoryBatch deferredHistory =
-                                gaMDModule_->gpuExecutor()->takeHistory();
-                        // 温度、压力、表面张力和三类样本的回放顺序都由 EnergyOutput 负责。
-                        energyOutput.completeDeferredGpuSamples(
-                                deferredHistory.energySamples,
-                                deferredHistory.forceVirials,
-                                deferredHistory.constraintVirials,
-                                deferredHistory.kineticEnergy.totalTensors,
-                                deferredHistory.kineticEnergy.groupKineticEnergies,
-                                deferredPressureBoxes);
-                        gaMDModule_->writeBufferedProductionOutput(
-                                deferredGamdOutputSteps, deferredHistory.energySamples, step, wallCycleCounters_);
-                        deferredGamdOutputSteps.clear();
-                        deferredPressureBoxes.clear();
-                    }
-                    else
-                    {
-                        energyOutput.deferGpuSamples(t, *enerd_);
-                        std::array<real, DIM * DIM> pressureBox;
-                        std::copy_n(lastbox[0], DIM * DIM, pressureBox.begin());
-                        deferredPressureBoxes.push_back(pressureBox);
-                        deferredGamdOutputSteps.push_back(step);
-                    }
+                    energyOutput.deferGpuSamples(t, *enerd_);
+                    std::array<real, DIM * DIM> pressureBox;
+                    std::copy_n(lastbox[0], DIM * DIM, pressureBox.begin());
+                    deferredPressureBoxes.push_back(pressureBox);
+                    deferredGamdOutputSteps.push_back(step);
                 }
 
                 energyOutput.addDataAtEnergyStep(outputDHDL,

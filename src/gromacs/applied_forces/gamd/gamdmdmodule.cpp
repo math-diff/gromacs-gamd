@@ -91,7 +91,17 @@ const GaMDStepPlan& GaMDMDModule::prepareStep(int64_t step, bool pressureCouplin
 {
     try
     {
-        return runtime_->prepareStep(step, pressureCouplingThisStep);
+        const auto& plan = runtime_->prepareStep(step, pressureCouplingThisStep);
+        if (gpuExecutor_ != nullptr)
+        {
+            // 强制权重、单步快照和影子比较也可能独立需要二面角分力。
+            const bool needed = gaMDUsesDihedralBoost(plan.bias.boostType)
+                                || diagnostics_->forceOverrides().enabled
+                                || diagnostics_->dihedralForceOutputRequested(step)
+                                || gpuExecutor_->dihedralShadowEnabled();
+            gpuExecutor_->setDihedralForcesNeeded(needed);
+        }
+        return plan;
     }
     GMX_CATCH_ALL_AND_EXIT_WITH_FATAL_ERROR;
 }

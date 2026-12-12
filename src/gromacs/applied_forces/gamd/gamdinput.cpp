@@ -277,8 +277,8 @@ void GaMDRuntime::loadParameters()
         GMX_THROW(InvalidInputError("GaMD sigma0P and sigma0D must be finite."));
     }
 
-    const bool usesPotentialBoost = (parameters_.boostType == 1 || parameters_.boostType == 3);
-    const bool usesDihedralBoost  = (parameters_.boostType == 2 || parameters_.boostType == 3);
+    const bool usesPotentialBoost = gaMDUsesPotentialBoost(parameters_.boostType);
+    const bool usesDihedralBoost  = gaMDUsesDihedralBoost(parameters_.boostType);
     // 上面已拒绝非有限值，这里只需检查是否为正。
     if (usesPotentialBoost)
     {

@@ -368,6 +368,8 @@ private:
     //! Host portions of energy samples whose GPU potential terms are staged in a later batch.
     std::vector<std::array<real, F_NRE>> deferredGpuEnergySamples_;
     std::vector<double>                  deferredGpuEnergyTimes_;
+    //! Reference pressure times volume, completed with the total energy before binning.
+    std::vector<real> deferredEnthalpy_;
     //! Whether the next step should defer energy, virial and kinetic bins together.
     bool deferNextGpuSample_ = false;
     //! Degrees of freedom of each temperature-coupling group, for deferred temperatures.

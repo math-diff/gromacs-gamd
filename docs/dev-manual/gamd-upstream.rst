@@ -63,7 +63,8 @@ and the optional GPU executor. Keep that single ownership chain.
      - Legacy restart/reconciliation and text output. Isolated so native
        checkpoint migration need not change scientific mathematics.
    * - ``gamd_scale_gpu.cu``
-     - Existing device-state layout and launch wrapper around the shared math.
+     - One ordered CUDA reduction, shared bias evaluation and paired history write.
+       The force kernels remain in the single-precision translation unit.
    * - ``gamdexecution.h/.cpp``
      - Execution selection and the legacy current-step correction entry. The
        CPU/GPU force sequences are private here.
@@ -94,7 +95,7 @@ and population-variance convention are unchanged.
 
 Legacy input and restart parsing use ``TextReader``, ``splitString``, and the
 native strict numeric converters. Attached ``#``/``;`` comments, 64-bit
-counters, restart versions 1--3, and NaN placeholder columns in parameter
+counters, restart versions 1--4, and NaN placeholder columns in parameter
 history remain supported. Reconciliation preserves row whitespace and checks
 write, flush, synchronization and close errors before replacing an output file.
 
@@ -150,10 +151,43 @@ The MD loop uses ``useGpuResidentGaMD`` for the selected execution mode and
 CUDA Graph eligibility and replay retain their own scheduling checks. CPU
 GaMD requires CPU update; GPU update requires the supported resident path.
 Native CPU force work still controls its coordinate copies and event waits.
+Leap-frog needs the current half-step kinetic energy on the step *before*
+velocity scaling. Thermostat sampling, COM removal, inter-simulation signals,
+restart and post-exchange steps require current host data, independently of
+file output. An immediate update primes the next half-step history. Fixed-box
+GaMD can suspend graph replay for such a step without discarding the graphs;
+neighbor searches and dynamic-box virial updates still invalidate them.
 
-``do_force`` explicitly calls the module's restart writer immediately before
-``reset_enerdata``. The native energy reset retains its one-argument interface
-and only clears energy data. Constraint virial handling stays in
+The graph launch and the local trajectory copies run on different streams.
+On a non-search output step following graph replay, count one additional
+consumer of the coordinate-update event and enqueue its wait on the update
+stream before the force tasks consume the event. Both position and velocity
+copies use this stream. A search step already waits before copying. PME
+tuning needs host coordinates for DD cutoff checks only; the resident
+single-rank path has no DD atom ordering and skips that early copy.
+
+The kinetic buffer reserves slot zero for the most recent half-step tensor
+of each temperature group. Slots 1 through 4096 hold full-step tensors,
+each the mean of two adjacent half steps. The first update seeds slot zero
+before COM removal or box scaling. A batch drain restores the last half and
+full tensors and marks the previous step as reduced on the single PP rank.
+Without the matching step number, native leap-frog would discard the restored
+half step as missing. On restart, use the saved tensor after a COM removal
+or pressure scaling; otherwise the native velocity calculation can rebuild
+it even for an older checkpoint.
+
+After force evaluation, the MD loop drains deferred samples, updates the
+GaMD text outputs and writes the GaMD snapshot before the native checkpoint
+captures the kinetic state and energy history. Statistics stages use
+version 4, with post-step statistics and the four pre-update parameters in
+``replay_bias``. Only a matching same-step continuation replays this bias
+and skips the already committed statistics update. A new production segment
+uses the trained state. Other stages still write version 3.
+Once a stage export moves the latest checkpoint to the previous slot,
+further exports replace only the current file. Loading the previous slot
+keeps it protected until the next native checkpoint supersedes it.
+
+Constraint virial handling stays in
 ``UpdateConstrainGpu::Impl::integrate``: the deferred branch records device
 history, while the immediate branch copies LINCS and SETTLE virials and applies
 the existing scale in that order.
@@ -182,17 +216,26 @@ shadow switches through its constructor. GPU-shadow combinations that a
 CPU-update run cannot support are rejected when the executor is created.
 The current-step correction entry performs energy accounting, derives the two
 force weights once from the host result, then calls the separate CPU or GPU
-sequence in ``gamdexecution.cpp``. The live GPU correction reads the device
-bias state; the host weights scale the host virial and feed the shadow.
+sequence in ``gamdexecution.cpp``. The live GPU correction normally reads device
+weights. With CPU force work, a dispersion correction, an Ewald net-charge
+correction or a host PME solve,
+the host supplies complete weights to the same CUDA kernel and scales the
+virial. These steps do not record deferred samples. On device-only steps
+one scalar kernel sums potential terms in host order, computes the bias
+and writes the energy and corrected force virial to a single reserved slot.
+Potential-only runs skip separate dihedral force accumulation unless an
+override, a snapshot or a shadow requires it. Normal bonded forces and
+dihedral energy reporting remain active.
 ``sim_util.cpp`` retains the call at the original force-processing boundary.
 The CPU dihedral helper in ``gamddihedralforces.cpp`` reuses the native bonded
 kernels and overwrites its output buffers completely. The module owns the
 buffers of the CPU correction and the shadow owns its own, so no scratch state
 is thread-local.
 
-Each sequence applies the correction without interruption. When the module
-owns a ``GaMDForceShadow``, the sequence calls one capture entry before and one
-compare entry after the correction. On the GPU path these positions keep the
+On CPU update the one-time shadow captures raw forces only for the first
+non-identity correction. A requested dihedral snapshot can still be compared
+independently. On GPU update, capture and compare bracket each correction.
+These positions keep the
 shadow-mode event contract: ``sim_util.cpp`` expects two consumers of the
 reduced-force event, and the executor creates its forces-ready event with two
 consumers. The capture waits for the raw forces before the correction consumes
@@ -222,6 +265,8 @@ dihedral and final-force snapshots and reports requested-file failures
 explicitly.
 
 ``EnergyOutput::deferGpuSamples`` marks energy, virial and kinetic bins together.
+Enthalpy uses the original sample's reference-pressure pV term and is binned
+only after both potential and kinetic corrections have been applied.
 The MD loop passes the device history and its host boxes as plain arrays to
 ``EnergyOutput::completeDeferredGpuSamples``, which checks every array against
 the deferred sample count. It derives temperatures, pressures and surface

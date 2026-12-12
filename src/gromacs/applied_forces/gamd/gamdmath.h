@@ -57,6 +57,26 @@ namespace gmx
 //! Existing force-weight safety floor; applied after evaluating the bias.
 constexpr double c_gaMDScaleFloor = 0.01;
 
+//! Whether igamd selects a total-potential boost, alone or in dual mode.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+        constexpr bool
+        gaMDUsesPotentialBoost(int boostType)
+{
+    return boostType == 1 || boostType == 3;
+}
+
+//! Whether igamd selects a dihedral boost, alone or in dual mode.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+        constexpr bool
+        gaMDUsesDihedralBoost(int boostType)
+{
+    return boostType == 2 || boostType == 3;
+}
+
 /*! \brief Interaction types that form the GaMD dihedral component.
  *
  * This is the scientific definition of the dihedral partition: changing it
@@ -108,7 +128,7 @@ __host__ __device__
     }
 
     // 先算二面角偏置，双重偏置的总势能计算需要用到这个结果。
-    if ((parameters.boostType == 2 || parameters.boostType == 3) && dihedralEnergy < parameters.thresholdD)
+    if (gaMDUsesDihedralBoost(parameters.boostType) && dihedralEnergy < parameters.thresholdD)
     {
         const double energyDifference = parameters.thresholdD - dihedralEnergy;
         result.boostD                 = 0.5 * parameters.kD * energyDifference * energyDifference;
@@ -121,8 +141,7 @@ __host__ __device__
         totalEnergyForPotentialBoost += result.boostD;
     }
 
-    if ((parameters.boostType == 1 || parameters.boostType == 3)
-        && totalEnergyForPotentialBoost < parameters.thresholdP)
+    if (gaMDUsesPotentialBoost(parameters.boostType) && totalEnergyForPotentialBoost < parameters.thresholdP)
     {
         const double energyDifference = parameters.thresholdP - totalEnergyForPotentialBoost;
         result.boostP                 = 0.5 * parameters.kP * energyDifference * energyDifference;

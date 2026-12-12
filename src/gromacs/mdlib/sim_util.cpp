@@ -73,6 +73,7 @@
 #include "gromacs/gmxlib/nrnb.h"
 #include "gromacs/gpu_utils/devicebuffer_datatype.h"
 #include "gromacs/gpu_utils/gpu_utils.h"
+#include "gromacs/gpu_utils/gpueventsynchronizer.h"
 #include "gromacs/imd/imd.h"
 #include "gromacs/listed_forces/disre.h"
 #include "gromacs/listed_forces/listed_forces.h"
@@ -1056,6 +1057,11 @@ static int getExpectedLocalXReadyOnDeviceConsumptionCount(const SimulationWorklo
         // Event is consumed by force clearing which waits for the update to complete
         result++;
     }
+    if (stepWork.waitForGpuUpdateBeforeOutput)
+    {
+        // 位置和速度在同一条流上回传，两种输出共用一次等待。
+        result++;
+    }
     if (simulationWork.useGpuUpdate && domainWork.haveCpuLocalForceWork)
     {
         // Event is consumed when waiting for it on the CPU prior to CPU force buffer clearing.
@@ -1671,6 +1677,11 @@ void do_force(FILE*                         fplog,
         {
             stateGpu->setXUpdatedOnDeviceEventExpectedConsumptionCount(
                     expectedLocalXReadyOnDeviceConsumptionCount);
+            if (stepWork.waitForGpuUpdateBeforeOutput)
+            {
+                // 上一步的图在独立流上运行。先让回传流等它完成，再让求力任务消费同一事件。
+                localXReadyOnDevice->enqueueWaitEvent(*stateGpu->getUpdateStream());
+            }
         }
     }
 
@@ -1770,6 +1781,11 @@ void do_force(FILE*                         fplog,
         if (domainWork.haveGpuBondedWork && !simulationWork.havePpDomainDecomposition)
         {
             fr->listedForcesGpu->setPbcAndlaunchKernel(fr->pbcType, box, fr->bMolPBC, stepWork);
+        }
+        else if (useGpuGaMDShortRangeVirial)
+        {
+            // 本地没有成键内核时，非键短程维里仍要使用当前的周期盒矢量。
+            fr->listedForcesGpu->setPbc(fr->pbcType, box, true);
         }
 
         /* launch local nonbonded work on GPU */
@@ -2006,12 +2022,6 @@ void do_force(FILE*                         fplog,
 
         reduceAndUpdateMuTot(
                 &dipoleData, cr, (fr->efep != FreeEnergyPerturbationType::No), lambda, muTotal, ddBalanceRegionHandler);
-    }
-
-    // 在清空能量前保存 GaMD 重启状态，保持原来的写入时机。
-    if (runScheduleWork.gaMDModule != nullptr)
-    {
-        runScheduleWork.gaMDModule->writeRestartState(step);
     }
 
     /* Reset energies */
@@ -2601,7 +2611,7 @@ void do_force(FILE*                         fplog,
         stateGpu->setFReadyOnDeviceEventExpectedConsumptionCount(AtomLocality::Local, 1);
     }
 
-    if (stepWork.computeEnergy && fr->listedForcesGpu != nullptr
+    if (stepWork.computeEnergy && !stepWork.useHostGaMDWeights && fr->listedForcesGpu != nullptr
         && runScheduleWork.gaMDModule != nullptr && runScheduleWork.gaMDModule->gpuExecutor() != nullptr
         && runScheduleWork.gaMDModule->gpuExecutor()->energyEnabled())
     {
@@ -2614,10 +2624,6 @@ void do_force(FILE*                         fplog,
                 gamdParameters,
                 runScheduleWork.gaMDModule->diagnostics().forceOverrides(),
                 !stepWork.stageGpuEnergyAndVirialToHost);
-        if (useGpuGaMDShortRangeVirial && !stepWork.stageGpuEnergyAndVirialToHost)
-        {
-            runScheduleWork.gaMDModule->gpuExecutor()->recordForceVirialSample();
-        }
     }
 
     launchGpuEndOfStepTasks(

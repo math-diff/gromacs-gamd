@@ -81,15 +81,20 @@ struct GaMDBondedDeviceBuffers
 /*! \libinternal \brief Kinetic records for the ordered steps in one deferred batch. */
 struct GaMDKineticEnergyHistory
 {
-    //! Number of temperature groups represented by each sample.
-    int numGroups = 0;
+    //! The last deferred step feeds both native checkpoint writing and the next leap-frog step.
+    struct GroupState
+    {
+        //! Kinetic tensor before COM removal or barostat scaling.
+        std::array<real, DIM * DIM> halfStep;
+        //! Average of the two adjacent half-step tensors.
+        std::array<real, DIM * DIM> fullStep;
+    };
+    //! State of each temperature group at the end of the batch.
+    std::vector<GroupState> lastStep;
     //! One full-step kinetic tensor per deferred sample.
     std::vector<std::array<real, DIM * DIM>> totalTensors;
     //! Sample-major kinetic energy values for every temperature group.
     std::vector<real> groupKineticEnergies;
-
-    //! Returns the number of full-step kinetic samples.
-    int numSamples() const { return static_cast<int>(totalTensors.size()); }
 };
 
 /*! \brief Complete, count-checked records for the same deferred simulation steps. */
@@ -151,6 +156,8 @@ public:
     //! Updates the periodic geometry used by device virial reduction.
     void setPbc(const PbcAiuc& pbcAiuc);
 
+    //! Enable separate dihedral forces only for a correction or an explicit diagnostic.
+    void setDihedralForcesNeeded(bool needed) { dihedralForcesNeeded_ = needed; }
     //! Clears and exposes module-owned dihedral accumulation buffers.
     GaMDBondedDeviceBuffers prepareBondedForceAccumulation();
     //! Maps completed dihedral forces to state order and computes their virial.
@@ -170,9 +177,6 @@ public:
     //! Read all deferred records together and clear their counters in stream order.
     GaMDHistoryBatch takeHistory();
 
-    //! Records corrected force virial in the current deferred sample slot.
-    void recordForceVirialSample();
-
     /*! \brief Bind the update stream and allocate GaMD-owned deferred global histories. */
     void initializeUpdateHistory(int numTemperatureGroups, const DeviceStream& updateStream);
     /*! \brief Bind device velocity data and copy immutable mass/group metadata. */
@@ -187,8 +191,6 @@ public:
                                 real                scaleFactor);
     /*! \brief Advance half-step kinetic state and optionally record a full-step sample. */
     void recordKineticEnergy(bool recordSample);
-    //! Returns previous half-step tensors for resuming host global work.
-    std::vector<std::array<real, DIM * DIM>> previousHalfStepKineticEnergy();
 
     //! Synchronously copies raw dihedral forces in state atom order.
     void copyDihedralForces(ArrayRef<RVec> forces);
@@ -204,12 +206,17 @@ public:
                                     real                 totalScale,
                                     real                 dihedralCorrectionScale,
                                     ArrayRef<RVec>       correctedForces);
-    //! Waits for raw forces, corrects the live device buffer with the device bias state and records readiness.
-    void applyForceCorrection(DeviceBuffer<RVec> forces, GpuEventSynchronizer* rawForcesReady);
+    //! Waits for raw forces, uses device weights or the complete host weights and records readiness.
+    void applyForceCorrection(DeviceBuffer<RVec>    forces,
+                              GpuEventSynchronizer* rawForcesReady,
+                              bool                  useDeviceScale,
+                              real                  totalScale,
+                              real                  dihedralCorrectionScale);
     //! Returns the post-correction event consumed by GPU update.
     GpuEventSynchronizer* forcesReadyEvent();
 
 private:
+    bool dihedralForcesNeeded_ = false;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

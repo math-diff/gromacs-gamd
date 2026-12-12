@@ -180,7 +180,6 @@ SimulationWorkload createSimulationWorkload(const gmx::MDLogger& mdlog,
             devFlags.enableCudaGraphs || (useGpuResidentGaMD && GMX_HAVE_GPU_GRAPH_SUPPORT);
     simulationWorkload.useMdGpuGraph =
             enableMdGpuGraph && useGpuForUpdate
-            && simulationWorkload.gamdExecutionMode != GaMDExecutionMode::CpuReference
             && (simulationWorkload.haveSeparatePmeRank ? simulationWorkload.useGpuPmePpCommunication : true)
             && (havePpDomainDecomposition ? simulationWorkload.useGpuHaloExchange : true)
             && (havePpDomainDecomposition ? (GMX_THREAD_MPI > 0) : true)

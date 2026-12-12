@@ -63,26 +63,26 @@ void GaMDRuntime::setCheckpointingThisStep(bool checkpointingThisStep)
     checkpointingThisStep_ = checkpointingThisStep;
 }
 
-GaMDStage GaMDRuntime::determineStage(int64_t step) const
+GaMDStage GaMDParameters::stageAt(int64_t step) const
 {
-    if (forceProductionRestart_)
+    if (restartMode != 0)
     {
         return GaMDStage::Production;
     }
 
-    if (step <= parameters_.conventionalPrepEnd)
+    if (step <= conventionalPrepEnd)
     {
         return GaMDStage::ConventionalPreparation;
     }
-    if (step <= parameters_.conventionalEnd)
+    if (step <= conventionalEnd)
     {
         return GaMDStage::ConventionalStatistics;
     }
-    if (step <= parameters_.conventionalEnd + parameters_.boostPrepLength)
+    if (step <= conventionalEnd + boostPrepLength)
     {
         return GaMDStage::BoostPreparation;
     }
-    if (step <= parameters_.conventionalEnd + parameters_.boostLength)
+    if (step <= conventionalEnd + boostLength)
     {
         return GaMDStage::BoostStatistics;
     }
@@ -106,11 +106,15 @@ const GaMDStepPlan& GaMDRuntime::prepareStep(int64_t step, bool pressureCoupling
     stepResult_               = {};
     stepPlan_.step            = step;
     stepPlan_.bias.boostType  = parameters_.boostType;
-    stepPlan_.bias.stage      = determineStage(step);
-    stepPlan_.bias.thresholdP = potentialStatistics_.threshold;
-    stepPlan_.bias.kP         = potentialStatistics_.forceConstant;
-    stepPlan_.bias.thresholdD = dihedralStatistics_.threshold;
-    stepPlan_.bias.kD         = dihedralStatistics_.forceConstant;
+    stepPlan_.bias.stage      = parameters_.stageAt(step);
+    // 同一步续跑要用当初求力的参数；下一步再用已经更新好的统计量。
+    if (step != replayStep_)
+    {
+        stepPlan_.bias.thresholdP = potentialStatistics_.threshold;
+        stepPlan_.bias.kP         = potentialStatistics_.forceConstant;
+        stepPlan_.bias.thresholdD = dihedralStatistics_.threshold;
+        stepPlan_.bias.kD         = dihedralStatistics_.forceConstant;
+    }
 
     // 只有 resident 路径会查询这个结果，而它总是缓冲生产文本输出，所以输出节奏本身不要求暂存。
     const bool forcedScale          = diagnostics_.forceOverrides().enabled;
@@ -144,7 +148,7 @@ void GaMDRuntime::setBufferedProductionOutputEnabled(bool enabled)
 
 void GaMDRuntime::warnIfRunTooShort(int64_t initStep, int64_t nsteps)
 {
-    if (!parametersLoaded_ || nsteps < 0 || parameters_.restartMode != 0 || forceProductionRestart_)
+    if (!parametersLoaded_ || nsteps < 0 || parameters_.restartMode != 0)
     {
         return;
     }
@@ -173,15 +177,16 @@ void GaMDRuntime::warnIfRunTooShort(int64_t initStep, int64_t nsteps)
     }
 }
 
-double GaMDRuntime::validateAndClampScale(const char*                 label,
-                                          double                      rawScale,
-                                          double                      energy,
-                                          const GaMDEnergyStatistics& stat,
-                                          int64_t                     step,
-                                          bool*                       warnedAtFloor)
+double GaMDRuntime::validateAndClampScale(const char* label,
+                                          double      rawScale,
+                                          double      energy,
+                                          double      threshold,
+                                          double      forceConstant,
+                                          int64_t     step,
+                                          bool*       warnedAtFloor)
 {
-    if (!std::isfinite(rawScale) || !std::isfinite(energy) || !std::isfinite(stat.threshold)
-        || !std::isfinite(stat.forceConstant))
+    if (!std::isfinite(rawScale) || !std::isfinite(energy) || !std::isfinite(threshold)
+        || !std::isfinite(forceConstant))
     {
         GMX_THROW(SimulationInstabilityError(
                 formatString("Non-finite GaMD %s boost quantity at step %" PRId64
@@ -191,8 +196,8 @@ double GaMDRuntime::validateAndClampScale(const char*                 label,
                              step,
                              rawScale,
                              energy,
-                             stat.threshold,
-                             stat.forceConstant)));
+                             threshold,
+                             forceConstant)));
     }
 
     if (rawScale <= c_gaMDScaleFloor && !*warnedAtFloor)
@@ -210,8 +215,8 @@ double GaMDRuntime::validateAndClampScale(const char*                 label,
                         step,
                         rawScale,
                         energy,
-                        stat.threshold,
-                        stat.forceConstant);
+                        threshold,
+                        forceConstant);
         *warnedAtFloor = true;
     }
     return std::max(c_gaMDScaleFloor, rawScale);
@@ -219,7 +224,9 @@ double GaMDRuntime::validateAndClampScale(const char*                 label,
 
 GaMDStepResult GaMDRuntime::evaluateClampedBias(int64_t step, double potentialEnergy, double dihedralEnergy)
 {
-    GaMDStepResult result = evaluateGaMDBias(biasParameters(), potentialEnergy, dihedralEnergy);
+    // 重放快照时，告警必须使用求力的步首参数，而不是步末统计。
+    const auto&    bias   = stepPlan_.bias;
+    GaMDStepResult result = evaluateGaMDBias(bias, potentialEnergy, dihedralEnergy);
     if (stepPlan_.bias.stage < GaMDStage::BoostPreparation)
     {
         return result;
@@ -242,11 +249,12 @@ GaMDStepResult GaMDRuntime::evaluateClampedBias(int64_t step, double potentialEn
     result.scaleP = validateAndClampScale("total-potential",
                                           result.scaleP,
                                           totalEnergyForPotentialBoost,
-                                          potentialStatistics_,
+                                          bias.thresholdP,
+                                          bias.kP,
                                           step,
                                           &warnedPotentialScaleFloor_);
     result.scaleD = validateAndClampScale(
-            "dihedral", result.scaleD, dihedralEnergy, dihedralStatistics_, step, &warnedDihedralScaleFloor_);
+            "dihedral", result.scaleD, dihedralEnergy, bias.thresholdD, bias.kD, step, &warnedDihedralScaleFloor_);
     return result;
 }
 
@@ -270,15 +278,10 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
     if (forceOverrides.enabled)
     {
         // 强制诊断直接采用配置的力权重和偏置能量，不更新统计量。
-        const GaMDEnergyStatistics overrideStats{};
-        stepResult_.scaleP = validateAndClampScale("total-potential",
-                                                   forceOverrides.totalScale,
-                                                   totalPotentialEnergy,
-                                                   overrideStats,
-                                                   step,
-                                                   &warnedPotentialScaleFloor_);
+        stepResult_.scaleP = validateAndClampScale(
+                "total-potential", forceOverrides.totalScale, totalPotentialEnergy, 0.0, 0.0, step, &warnedPotentialScaleFloor_);
         stepResult_.scaleD = validateAndClampScale(
-                "dihedral", forceOverrides.dihedralScale, dihedralEnergy, overrideStats, step, &warnedDihedralScaleFloor_);
+                "dihedral", forceOverrides.dihedralScale, dihedralEnergy, 0.0, 0.0, step, &warnedDihedralScaleFloor_);
         stepResult_.boostP = forceOverrides.potentialBoost;
         stepResult_.boostD = forceOverrides.dihedralBoost;
     }
@@ -286,9 +289,7 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
     {
         stepResult_ = evaluateClampedBias(step, totalPotentialEnergy, dihedralEnergy);
 
-        const bool updateStat = (stepPlan_.bias.stage == GaMDStage::ConventionalStatistics
-                                 || stepPlan_.bias.stage == GaMDStage::BoostStatistics);
-        if (updateStat)
+        if (gaMDUpdatesStatistics(stepPlan_.bias.stage) && step != replayStep_)
         {
             const bool updateAverageWindow    = (step % parameters_.averagingWindow == 0);
             double     totalPotentialForStats = totalPotentialEnergy;
@@ -298,7 +299,7 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
                 totalPotentialForStats = totalPotentialEnergy + stepResult_.boostP + stepResult_.boostD;
             }
 
-            if (parameters_.boostType == 1 || parameters_.boostType == 3)
+            if (gaMDUsesPotentialBoost(parameters_.boostType))
             {
                 updateGaMDStatistics(totalPotentialForStats,
                                      compat::make_not_null(&potentialStatistics_),
@@ -310,7 +311,7 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
                 }
             }
 
-            if (parameters_.boostType == 2 || parameters_.boostType == 3)
+            if (gaMDUsesDihedralBoost(parameters_.boostType))
             {
                 updateGaMDStatistics(dihedralEnergy,
                                      compat::make_not_null(&dihedralStatistics_),
@@ -327,13 +328,13 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
                                               || stepPlan_.bias.stage == GaMDStage::BoostStatistics;
             if (updateBiasParameters)
             {
-                if (parameters_.boostType == 1 || parameters_.boostType == 3)
+                if (gaMDUsesPotentialBoost(parameters_.boostType))
                 {
                     calculateThresholdAndForceConstant(parameters_.potentialMode,
                                                        parameters_.potentialSigmaLimit,
                                                        compat::make_not_null(&potentialStatistics_));
                 }
-                if (parameters_.boostType == 2 || parameters_.boostType == 3)
+                if (gaMDUsesDihedralBoost(parameters_.boostType))
                 {
                     calculateThresholdAndForceConstant(parameters_.dihedralMode,
                                                        parameters_.dihedralSigmaLimit,

@@ -693,6 +693,11 @@ TEST_P(EnergyOutputTest, DeferredGpuSamplesPreserveEnergyHistory)
     inputrec_.etc                         = parameters.temperatureCouplingScheme;
     inputrec_.pressureCouplingOptions.epc = parameters.pressureCouplingScheme;
     inputrec_.eI                          = parameters.integrator;
+    // 用非零参考压力和不同盒子大小检验每个样本的 pV。
+    for (int axis = 0; axis < DIM; ++axis)
+    {
+        inputrec_.pressureCouplingOptions.ref_p[axis][axis] = 1.0_real;
+    }
     MDModulesNotifiers immediateNotifiers;
     MDModulesNotifiers deferredNotifiers;
     EnergyOutput       immediate(
@@ -772,9 +777,20 @@ TEST_P(EnergyOutputTest, DeferredGpuSamplesPreserveEnergyHistory)
             std::array<real, DIM * DIM> box;
             std::copy_n(box_[0], DIM * DIM, box.begin());
             boxSamples.push_back(box);
-            deferred.deferGpuSamples(time_, *enerdata_);
             for (EnergyOutput* output : outputs)
             {
+                if (output == &deferred)
+                {
+                    // 先让逐步路径得到真值，再模拟设备还没有回传势能和动能的时刻。
+                    const real missingEnergy = energy[F_EPOT] + energy[F_EKIN];
+                    std::fill_n(enerdata_->term.begin(), F_EPOT + 1, 0.0_real);
+                    enerdata_->term[F_EKIN] = 0;
+                    enerdata_->term[F_ETOT] -= missingEnergy;
+                    enerdata_->term[F_ECONSERVED] -= missingEnergy;
+                    enerdata_->term[F_TEMP] = 0;
+                    enerdata_->term[F_PRES] = 0;
+                    deferred.deferGpuSamples(time_, *enerdata_);
+                }
                 output->addDataAtEnergyStep(false,
                                             true,
                                             time_,

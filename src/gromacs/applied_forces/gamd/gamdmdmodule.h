@@ -147,7 +147,7 @@ public:
                                        gmx_wallcycle* wallCycle = nullptr);
     //! Mirrors the GROMACS checkpoint decision for this step.
     void setCheckpointingThisStep(bool checkpointingThisStep);
-    //! Writes restart state before standard energy buffers are reset.
+    //! Writes completed GaMD state before the native checkpoint.
     void writeRestartState(int64_t step);
     //! Warns when the requested run cannot reach production; called on the first MD step.
     void warnIfRunTooShort(int64_t initStep, int64_t numSteps);

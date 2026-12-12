@@ -750,8 +750,9 @@ __device__ __forceinline__ void cmap_gpu(const int i,
 
     constexpr float c_rad2DegFloat   = 180.0F / CUDART_PI_F;
     const float     gridWidthRadians = twoPi / gridSpacing;
-    const int       iphi1            = static_cast<int>(xphi1 / gridWidthRadians);
-    const int       iphi2            = static_cast<int>(xphi2 / gridWidthRadians);
+    // 接近 2π 时除法可能向上舍入到 gridSpacing，仍应在最后一个格子内插值。
+    const int iphi1 = max(0, min(gridSpacing - 1, static_cast<int>(xphi1 / gridWidthRadians)));
+    const int iphi2 = max(0, min(gridSpacing - 1, static_cast<int>(xphi2 / gridWidthRadians)));
     const float     gridWidthDegrees = 360.0F / gridSpacing;
     const float     xphi1Degrees     = xphi1 * c_rad2DegFloat;
     const float     xphi2Degrees     = xphi2 * c_rad2DegFloat;

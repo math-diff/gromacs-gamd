@@ -23,4 +23,4 @@ The fixed six-float layout containing potential/dihedral energies, their force w
 _Avoid_: Energy shadow when referring to the production device buffer
 
 **Dihedral force snapshot**:
-One selected step's dihedral contribution to the corrected total force: `scaleP * scaleD * F_dihedral`. The file uses zero-based topology atom indices on CPU and GPU. Raw CPU evaluation traces are a separate record and may contain repeated evaluations.
+One selected step's dihedral contribution to the corrected total force: `scaleP * scaleD * F_dihedral`. The file uses zero-based topology atom indices on CPU and GPU.

@@ -527,12 +527,13 @@ void GaMDDiagnostics::dumpFinalForces(const int64_t step, const ArrayRef<const R
 
 void GaMDDiagnostics::logResidentEnergy()
 {
-    // resident 模式总是缓冲 GaMD 文本输出，所以只在标准能量和日志步回传主机。
+    // 控温和质心校正按各自的物理周期执行，与日志频率无关。
     GMX_LOG(logger_.info)
             .asParagraph()
             .appendText(
                     "[GaMD GPU INFO] Device-resident production energy enabled; host staging "
-                    "is retained for standard energy/log, checkpoint, adaptive-stage, diagnostic, "
+                    "is retained for standard energy/log, thermostat sampling, COM removal, "
+                    "pressure coupling, restart, checkpoint, exchange, adaptive-stage, diagnostic, "
                     "and full-history steps.\n");
 }
 

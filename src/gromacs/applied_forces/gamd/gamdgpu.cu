@@ -58,33 +58,6 @@ namespace gmx
 namespace
 {
 
-/*! \internal \brief Returns the device energy that stands for one host F_* energy term.
- *
- * The short-range nonbonded and reciprocal terms come from their producers'
- * buffers, all other terms from the listed-force energies, so that device sums
- * follow the order of the host sum_epot().
- */
-__device__ __forceinline__ float gamdDeviceEnergyTerm(const int    fType,
-                                                      const float* gm_nbLJEnergy,
-                                                      const float* gm_nbElecEnergy,
-                                                      const float* gm_pmeEnergy,
-                                                      const float* gm_listedEnergies)
-{
-    if (fType == F_COUL_SR)
-    {
-        return gm_nbElecEnergy[0];
-    }
-    if (fType == F_LJ)
-    {
-        return gm_nbLJEnergy[0];
-    }
-    if (fType == F_COUL_RECIP)
-    {
-        return gm_pmeEnergy[0];
-    }
-    return gm_listedEnergies[fType];
-}
-
 //! Writes a symmetric tensor stored as XX, XY, XZ, YY, YZ, ZZ as nine row-major components.
 __device__ __forceinline__ void writeSymmetricTensor(const float compact[6], float* gm_tensor)
 {
@@ -153,7 +126,7 @@ __global__ void recordConstraintVirialKernel(const float* gm_lincsVirial,
     }
 }
 
-/*! \internal \brief Reduces half-step kinetic tensors and temperature-group energies. */
+/*! \internal \brief Reduces one symmetric half-step kinetic tensor per temperature group. */
 __global__ void accumulateHalfStepKineticKernel(const int             numAtoms,
                                                 const int             numGroups,
                                                 const float3*         gm_velocities,
@@ -162,22 +135,21 @@ __global__ void accumulateHalfStepKineticKernel(const int             numAtoms,
                                                 float*                gm_halfKinetic)
 {
     const int               atom          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int               numComponents = 6 + numGroups;
+    const int               numComponents = 6 * numGroups;
     extern __shared__ float sm_warpSums[];
-    float                   values[8] = {};
-    int                     group     = 0;
+    // 最多两个温度组，每个原子只给自己的组贡献六个独立分量。
+    float values[12] = {};
     if (atom < numAtoms)
     {
-        group                 = gm_temperatureGroups[atom];
-        const float3 v        = gm_velocities[atom];
+        const int    groupOffset = 6 * gm_temperatureGroups[atom];
+        const float3 velocity    = gm_velocities[atom];
         const float  halfMass = 0.5F * gm_masses[atom];
-        values[0]             = halfMass * v.x * v.x;
-        values[1]             = halfMass * v.x * v.y;
-        values[2]             = halfMass * v.x * v.z;
-        values[3]             = halfMass * v.y * v.y;
-        values[4]             = halfMass * v.y * v.z;
-        values[5]             = halfMass * v.z * v.z;
-        values[6 + group]     = values[0] + values[3] + values[5];
+        values[groupOffset]      = halfMass * velocity.x * velocity.x;
+        values[groupOffset + 1]  = halfMass * velocity.x * velocity.y;
+        values[groupOffset + 2]  = halfMass * velocity.x * velocity.z;
+        values[groupOffset + 3]  = halfMass * velocity.y * velocity.y;
+        values[groupOffset + 4]  = halfMass * velocity.y * velocity.z;
+        values[groupOffset + 5]  = halfMass * velocity.z * velocity.z;
     }
 
     const unsigned int activeMask = __activemask();
@@ -215,160 +187,33 @@ __global__ void accumulateHalfStepKineticKernel(const int             numAtoms,
 __global__ void finalizeKineticHistoryKernel(const int    numGroups,
                                              const bool   recordSample,
                                              const float* gm_currentHalf,
-                                             float*       gm_previousHalf,
                                              int*         gm_historyCount,
                                              const int    historyCapacity,
                                              float*       gm_history)
 {
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    // 单线程收尾。第 0 槽跨步保存半步张量，主机步只更新它，不占用延后记录。
+    int slot = 0;
+    if (recordSample)
     {
-        int sampleIndex = -1;
-        if (recordSample)
-        {
-            sampleIndex = atomicAdd(gm_historyCount, 1);
-        }
-        const int   historyStride  = DIM * DIM + numGroups;
-        const float fullCompact[6] = { 0.5F * (gm_currentHalf[0] + gm_previousHalf[0]),
-                                       0.5F * (gm_currentHalf[1] + gm_previousHalf[1]),
-                                       0.5F * (gm_currentHalf[2] + gm_previousHalf[2]),
-                                       0.5F * (gm_currentHalf[3] + gm_previousHalf[3]),
-                                       0.5F * (gm_currentHalf[4] + gm_previousHalf[4]),
-                                       0.5F * (gm_currentHalf[5] + gm_previousHalf[5]) };
-        if (recordSample && sampleIndex < historyCapacity)
-        {
-            float* history = gm_history + sampleIndex * historyStride;
-            writeSymmetricTensor(fullCompact, history);
-            for (int group = 0; group < numGroups; ++group)
-            {
-                history[DIM * DIM + group] =
-                        0.5F * (gm_currentHalf[6 + group] + gm_previousHalf[6 + group]);
-            }
-        }
-        for (int component = 0; component < 6 + numGroups; ++component)
-        {
-            gm_previousHalf[component] = gm_currentHalf[component];
-        }
-    }
-}
-
-/*! \internal \brief Reduces the previous half-step kinetic tensor for each temperature group. */
-__global__ void accumulateGroupHalfKineticTensorKernel(const int             numAtoms,
-                                                       const int             numGroups,
-                                                       const float3*         gm_velocities,
-                                                       const float*          gm_masses,
-                                                       const unsigned short* gm_temperatureGroups,
-                                                       float*                gm_groupTensors)
-{
-    extern __shared__ float sm_groupKinetic[];
-    for (int component = threadIdx.x; component < numGroups * DIM * DIM; component += blockDim.x)
-    {
-        sm_groupKinetic[component] = 0.0F;
-    }
-    __syncthreads();
-    const int atom = blockIdx.x * blockDim.x + threadIdx.x;
-    if (atom < numAtoms)
-    {
-        const int    group    = gm_temperatureGroups[atom];
-        const float3 v        = gm_velocities[atom];
-        const float  value[3] = { v.x, v.y, v.z };
-        const float  halfMass = 0.5F * gm_masses[atom];
-        for (int row = 0; row < DIM; ++row)
-        {
-            for (int column = 0; column < DIM; ++column)
-            {
-                atomicAdd(&sm_groupKinetic[group * DIM * DIM + row * DIM + column],
-                          halfMass * value[row] * value[column]);
-            }
-        }
-    }
-    __syncthreads();
-    for (int component = threadIdx.x; component < numGroups * DIM * DIM; component += blockDim.x)
-    {
-        atomicAdd(&gm_groupTensors[component], sm_groupKinetic[component]);
-    }
-}
-
-/*! \internal \brief Accumulates raw potential and dihedral-partition energies in device order. */
-__global__ void reduceGamdRawEnergiesKernel(const float* gm_nbLJEnergy,
-                                            const float* gm_nbElecEnergy,
-                                            const float* gm_pmeEnergy,
-                                            const float* gm_listedEnergies,
-                                            float*       gm_gamdEnergies)
-{
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-    {
-        float totalEnergy = 0.0F;
-        for (int fType = 0; fType < F_EPOT; ++fType)
-        {
-            if (fType != F_DISRESVIOL && fType != F_ORIRESDEV)
-            {
-                totalEnergy += gamdDeviceEnergyTerm(
-                        fType, gm_nbLJEnergy, gm_nbElecEnergy, gm_pmeEnergy, gm_listedEnergies);
-            }
-        }
-
-        const float dihedralEnergy             = gaMDDihedralEnergy(gm_listedEnergies);
-        gm_gamdEnergies[c_gaMDPotentialEnergy] = totalEnergy;
-        gm_gamdEnergies[c_gaMDDihedralEnergy]  = dihedralEnergy;
-    }
-}
-
-/*! \internal \brief Appends a complete energy-component sample within the fixed capacity. */
-__global__ void recordGamdEnergySampleKernel(const float* gm_nbLJEnergy,
-                                             const float* gm_nbElecEnergy,
-                                             const float* gm_pmeEnergy,
-                                             const float* gm_listedEnergies,
-                                             const float* gm_gamdState,
-                                             int*         gm_historyCount,
-                                             const int    historyCapacity,
-                                             float*       gm_energyHistory)
-{
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-    {
-        const int sampleIndex = atomicAdd(gm_historyCount, 1);
-        if (sampleIndex >= historyCapacity)
+        slot = atomicAdd(gm_historyCount, 1) + 1;
+        if (slot > historyCapacity)
         {
             return;
         }
-        float* sample = gm_energyHistory + sampleIndex * F_NRE;
-        for (int fType = 0; fType < F_NRE; ++fType)
-        {
-            sample[fType] = 0.0F;
-        }
-        for (int fType = 0; fType < F_EPOT; ++fType)
-        {
-            sample[fType] = gamdDeviceEnergyTerm(
-                    fType, gm_nbLJEnergy, gm_nbElecEnergy, gm_pmeEnergy, gm_listedEnergies);
-        }
-        sample[F_EPOT] = gm_gamdState[c_gaMDPotentialEnergy] + gm_gamdState[c_gaMDPotentialBoost]
-                         + gm_gamdState[c_gaMDDihedralBoost];
     }
-}
-
-/*! \internal \brief Appends force virial with the same weights as the force correction. */
-__global__ void recordGamdForceVirialSampleKernel(const float* gm_shortRangeVirial,
-                                                  const float* gm_dihedralVirial,
-                                                  const float* gm_pmeEnergyAndVirial,
-                                                  const float* gm_gamdState,
-                                                  const int*   gm_historyCount,
-                                                  const int    historyCapacity,
-                                                  float*       gm_forceVirialHistory)
-{
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    const int stride = numGroups * DIM * DIM;
+    for (int group = 0; group < numGroups; ++group)
     {
-        const int sampleIndex = gm_historyCount[0] - 1;
-        if (sampleIndex < 0 || sampleIndex >= historyCapacity)
-        {
-            return;
-        }
-        const float scaleP                  = gm_gamdState[c_gaMDPotentialScale];
-        const float dihedralCorrectionScale = scaleP * (gm_gamdState[c_gaMDDihedralScale] - 1.0F);
-        float*      sample                  = gm_forceVirialHistory + sampleIndex * DIM * DIM;
+        float current[DIM * DIM];
+        writeSymmetricTensor(gm_currentHalf + 6 * group, current);
+        float* previous = gm_history + group * DIM * DIM;
         for (int component = 0; component < DIM * DIM; ++component)
         {
-            sample[component] =
-                    scaleP * (gm_shortRangeVirial[component] + gm_pmeEnergyAndVirial[1 + component])
-                    + dihedralCorrectionScale * gm_dihedralVirial[component];
+            if (recordSample)
+            {
+                previous[slot * stride + component] = 0.5F * (current[component] + previous[component]);
+            }
+            previous[component] = current[component];
         }
     }
 }
@@ -394,6 +239,13 @@ __global__ void gamdForceCorrectionKernel(const int     numAtoms,
                     gm_gamdState[c_gaMDPotentialScale] * (gm_gamdState[c_gaMDDihedralScale] - 1.0F);
         }
         const float3 rawForce      = gm_force[atom];
+        if (appliedDihedralCorrectionScale == 0.0F)
+        {
+            gm_force[atom] = make_float3(appliedTotalScale * rawForce.x,
+                                         appliedTotalScale * rawForce.y,
+                                         appliedTotalScale * rawForce.z);
+            return;
+        }
         const float3 dihedralForce = gm_dihedralForce[atom];
         gm_force[atom]             = make_float3(
                 appliedTotalScale * rawForce.x + appliedDihedralCorrectionScale * dihedralForce.x,
@@ -539,7 +391,8 @@ void GaMDGpuExecutor::Impl::recordKineticEnergy(const bool recordSample)
         return;
     }
 
-    clearDeviceBufferAsync(&d_updateCurrentHalfKinetic_, 0, 6 + updateNumTemperatureGroups_, *updateStream_);
+    const int numComponents = 6 * updateNumTemperatureGroups_;
+    clearDeviceBufferAsync(&d_updateCurrentHalfKinetic_, 0, numComponents, *updateStream_);
     constexpr int      c_kineticThreadsPerBlock = 256;
     KernelLaunchConfig kineticConfig;
     kineticConfig.blockSize[0] = c_kineticThreadsPerBlock;
@@ -548,8 +401,7 @@ void GaMDGpuExecutor::Impl::recordKineticEnergy(const bool recordSample)
     kineticConfig.gridSize[0] = (updateNumAtoms_ + c_kineticThreadsPerBlock - 1) / c_kineticThreadsPerBlock;
     kineticConfig.gridSize[1] = 1;
     kineticConfig.gridSize[2] = 1;
-    kineticConfig.sharedMemorySize =
-            (c_kineticThreadsPerBlock / 32) * (6 + updateNumTemperatureGroups_) * sizeof(float);
+    kineticConfig.sharedMemorySize = (c_kineticThreadsPerBlock / 32) * numComponents * sizeof(float);
 
     auto       kineticKernel = accumulateHalfStepKineticKernel;
     const auto kineticArgs   = prepareGpuKernelArguments(kineticKernel,
@@ -575,7 +427,6 @@ void GaMDGpuExecutor::Impl::recordKineticEnergy(const bool recordSample)
                                                         &updateNumTemperatureGroups_,
                                                         &recordSample,
                                                         &d_updateCurrentHalfKinetic_,
-                                                        &d_updatePreviousHalfKinetic_,
                                                         &d_updateKineticHistoryCount_,
                                                         &sc_historyCapacity,
                                                         &d_updateKineticHistory_);
@@ -585,57 +436,6 @@ void GaMDGpuExecutor::Impl::recordKineticEnergy(const bool recordSample)
                     nullptr,
                     "Finalize GaMD GPU kinetic-energy history",
                     finalizeArgs);
-}
-
-std::vector<std::array<real, DIM * DIM>> GaMDGpuExecutor::Impl::previousHalfStepKineticEnergy()
-{
-    GMX_ASSERT(updateStream_ != nullptr && updateVelocities_ != nullptr
-                       && d_updateMasses_ != nullptr && d_updateTemperatureGroups_ != nullptr,
-               "GaMD previous half-step kinetic state requires bound update buffers");
-    clearDeviceBufferAsync(
-            &d_updateGroupHalfKineticTensor_, 0, updateNumTemperatureGroups_ * DIM * DIM, *updateStream_);
-
-    constexpr int      c_kineticThreadsPerBlock = 256;
-    KernelLaunchConfig config;
-    config.blockSize[0] = c_kineticThreadsPerBlock;
-    config.blockSize[1] = 1;
-    config.blockSize[2] = 1;
-    config.gridSize[0] = (updateNumAtoms_ + c_kineticThreadsPerBlock - 1) / c_kineticThreadsPerBlock;
-    config.gridSize[1]      = 1;
-    config.gridSize[2]      = 1;
-    config.sharedMemorySize = updateNumTemperatureGroups_ * DIM * DIM * sizeof(float);
-
-    auto       kernel     = accumulateGroupHalfKineticTensorKernel;
-    const auto kernelArgs = prepareGpuKernelArguments(kernel,
-                                                      config,
-                                                      &updateNumAtoms_,
-                                                      &updateNumTemperatureGroups_,
-                                                      &updateVelocities_,
-                                                      &d_updateMasses_,
-                                                      &d_updateTemperatureGroups_,
-                                                      &d_updateGroupHalfKineticTensor_);
-    launchGpuKernel(kernel,
-                    config,
-                    *updateStream_,
-                    nullptr,
-                    "Stage GaMD temperature-group half-step kinetic energy",
-                    kernelArgs);
-    copyFromDeviceBuffer(h_updatePreviousHalfKinetic_.data(),
-                         &d_updateGroupHalfKineticTensor_,
-                         0,
-                         updateNumTemperatureGroups_ * DIM * DIM,
-                         *updateStream_,
-                         GpuApiCallBehavior::Sync,
-                         nullptr);
-
-    std::vector<std::array<real, DIM * DIM>> tensors(updateNumTemperatureGroups_);
-    for (int group = 0; group < updateNumTemperatureGroups_; ++group)
-    {
-        std::copy_n(h_updatePreviousHalfKinetic_.data() + group * DIM * DIM,
-                    DIM * DIM,
-                    tensors[group].begin());
-    }
-    return tensors;
 }
 
 void GaMDGpuExecutor::Impl::finishBondedForceAccumulation()
@@ -696,38 +496,25 @@ void GaMDGpuExecutor::Impl::launchEnergyReduction(const GaMDBiasParameters& para
 
     gamdPmeEnergyReadyEvent_->enqueueWaitEvent(deviceStream_);
 
-    // 两个内核都单线程运行，默认启动配置就是 1 个块、1 个线程、无共享内存。
-    KernelLaunchConfig config;
-    auto               kernel     = reduceGamdRawEnergiesKernel;
-    const auto kernelArgs = prepareGpuKernelArguments(kernel,
-                                                      config,
-                                                      &shortRangeLennardJonesEnergy_,
-                                                      &shortRangeElectrostaticEnergy_,
-                                                      &d_gamdPmeEnergy_,
-                                                      &listedEnergies_,
-                                                      &d_gamdState_);
-    launchGpuKernel(kernel, config, deviceStream_, nullptr, "Reduce GaMD raw energies", kernelArgs);
-    launchGamdProductionScaleKernel(d_gamdState_, parameters, forceOverrides, deviceStream_);
+    GaMDBiasBuffers buffers{};
+    buffers.lennardJones  = shortRangeLennardJonesEnergy_;
+    buffers.electrostatic = shortRangeElectrostaticEnergy_;
+    buffers.reciprocal    = d_gamdPmeEnergy_;
+    buffers.listed        = listedEnergies_;
+    buffers.state         = d_gamdState_;
     if (recordEnergySample)
     {
-        GMX_ASSERT(useGpuResidentGaMD_ && d_gamdEnergyHistory_ != nullptr
-                           && d_gamdEnergyHistoryCount_ != nullptr,
-                   "Deferred GaMD energy history requested while disabled");
-
-        auto       historyKernel     = recordGamdEnergySampleKernel;
-        const auto historyKernelArgs = prepareGpuKernelArguments(historyKernel,
-                                                                 config,
-                                                                 &shortRangeLennardJonesEnergy_,
-                                                                 &shortRangeElectrostaticEnergy_,
-                                                                 &d_gamdPmeEnergy_,
-                                                                 &listedEnergies_,
-                                                                 &d_gamdState_,
-                                                                 &d_gamdEnergyHistoryCount_,
-                                                                 &sc_historyCapacity,
-                                                                 &d_gamdEnergyHistory_);
-        launchGpuKernel(
-                historyKernel, config, deviceStream_, nullptr, "Record deferred GaMD energy sample", historyKernelArgs);
+        GMX_ASSERT(useGpuResidentGaMD_ && d_gamdEnergyHistory_ && d_gamdForceVirialHistory_
+                           && d_gamdEnergyHistoryCount_,
+                   "Deferred GaMD buffers must be bound together");
+        buffers.shortRangeVirial   = d_gamdShortRangeVirial_;
+        buffers.dihedralVirial     = d_gamdDihedralVirial_;
+        buffers.historyCount       = d_gamdEnergyHistoryCount_;
+        buffers.historyCapacity    = sc_historyCapacity;
+        buffers.energyHistory      = d_gamdEnergyHistory_;
+        buffers.forceVirialHistory = d_gamdForceVirialHistory_;
     }
+    launchGamdProductionScaleKernel(buffers, parameters, forceOverrides, deviceStream_);
     if (gamdEnergyShadowDiagnosticsEnabled_)
     {
         copyFromDeviceBuffer(h_gamdDiagnosticState_.data(),
@@ -785,26 +572,6 @@ std::vector<std::array<real, F_NRE>> GaMDGpuExecutor::Impl::takeGamdEnergyHistor
     }
     clearDeviceBufferAsync(&d_gamdEnergyHistoryCount_, 0, 1, deviceStream_);
     return samples;
-}
-
-void GaMDGpuExecutor::Impl::recordForceVirialSample()
-{
-    GMX_ASSERT(useGpuResidentGaMD_ && d_gamdForceVirialHistory_ != nullptr,
-               "Deferred GaMD force-virial history requested while disabled");
-
-    // 默认启动配置就是单线程：1 个块、1 个线程、无共享内存。
-    KernelLaunchConfig config;
-    auto               kernel     = recordGamdForceVirialSampleKernel;
-    const auto kernelArgs = prepareGpuKernelArguments(kernel,
-                                                      config,
-                                                      &d_gamdShortRangeVirial_,
-                                                      &d_gamdDihedralVirial_,
-                                                      &d_gamdPmeEnergy_,
-                                                      &d_gamdState_,
-                                                      &d_gamdEnergyHistoryCount_,
-                                                      &sc_historyCapacity,
-                                                      &d_gamdForceVirialHistory_);
-    launchGpuKernel(kernel, config, deviceStream_, nullptr, "Record deferred GaMD force virial", kernelArgs);
 }
 
 std::vector<std::array<real, DIM * DIM>> GaMDGpuExecutor::Impl::takeGamdForceVirialHistory(const int numSamples)
@@ -873,12 +640,13 @@ void GaMDGpuExecutor::Impl::launchShortRangeVirialReduction()
     wallcycle_stop(wallCycleCounters_, WallCycleCounter::LaunchGpuPp);
 }
 
-void GaMDGpuExecutor::Impl::launchGamdForceCorrectionKernel(DeviceBuffer<Float3>  forces,
-                                                            GpuEventSynchronizer* rawForcesReady)
+void GaMDGpuExecutor::Impl::launchGamdForceCorrectionKernel(DeviceBuffer<Float3> forces,
+                                                            bool                 useDeviceScale,
+                                                            real                 totalScale,
+                                                            real dihedralCorrectionScale)
 {
-    GMX_ASSERT(useGpuResidentGaMD_, "GaMD GPU force correction requested while disabled");
-    GMX_ASSERT(d_gamdState_ != nullptr, "GaMD device scale requested without device state storage");
-    rawForcesReady->enqueueWaitEvent(deviceStream_);
+    GMX_ASSERT(!useDeviceScale || d_gamdState_ != nullptr,
+               "GaMD device scale requested without device state storage");
 
     constexpr int      c_threadsPerBlock = 256;
     KernelLaunchConfig config;
@@ -890,44 +658,8 @@ void GaMDGpuExecutor::Impl::launchGamdForceCorrectionKernel(DeviceBuffer<Float3>
     config.gridSize[2]      = 1;
     config.sharedMemorySize = 0;
 
-    // 实际修正读取设备上的偏置状态；主机缩放参数只供影子内核使用，这里传入不会被读取的中性值。
-    const float unusedTotalScale              = 1.0F;
-    const float unusedDihedralCorrectionScale = 0.0F;
-    const bool  useDeviceScale                = true;
     auto        kernel                        = gamdForceCorrectionKernel;
     const auto  kernelArgs                    = prepareGpuKernelArguments(kernel,
-                                                      config,
-                                                      &gamdStateForceSize_,
-                                                      &unusedTotalScale,
-                                                      &unusedDihedralCorrectionScale,
-                                                      &d_gamdState_,
-                                                      &useDeviceScale,
-                                                      &d_gamdDihedralForcesState_,
-                                                      &forces);
-    launchGpuKernel(kernel, config, deviceStream_, nullptr, "GaMD in-place force correction", kernelArgs);
-    gamdForcesReadyEvent_->markEvent(deviceStream_);
-}
-
-void GaMDGpuExecutor::Impl::launchGamdForceCorrectionShadowKernel(real totalScale, real dihedralCorrectionScale)
-{
-    GMX_ASSERT(gamdDihedralShadowEnabled_,
-               "GaMD force-correction shadow kernel requested while disabled");
-    GMX_ASSERT(d_gamdCorrectedForcesState_ != nullptr && d_gamdDihedralForcesState_ != nullptr,
-               "GaMD force-correction shadow buffers have not been initialized");
-
-    constexpr int      c_threadsPerBlock = 256;
-    KernelLaunchConfig config;
-    config.blockSize[0]     = c_threadsPerBlock;
-    config.blockSize[1]     = 1;
-    config.blockSize[2]     = 1;
-    config.gridSize[0]      = (gamdStateForceSize_ + c_threadsPerBlock - 1) / c_threadsPerBlock;
-    config.gridSize[1]      = 1;
-    config.gridSize[2]      = 1;
-    config.sharedMemorySize = 0;
-
-    auto       kernel         = gamdForceCorrectionKernel;
-    const bool useDeviceScale = false;
-    const auto kernelArgs     = prepareGpuKernelArguments(kernel,
                                                       config,
                                                       &gamdStateForceSize_,
                                                       &totalScale,
@@ -935,8 +667,8 @@ void GaMDGpuExecutor::Impl::launchGamdForceCorrectionShadowKernel(real totalScal
                                                       &d_gamdState_,
                                                       &useDeviceScale,
                                                       &d_gamdDihedralForcesState_,
-                                                      &d_gamdCorrectedForcesState_);
-    launchGpuKernel(kernel, config, deviceStream_, nullptr, "GaMD force-correction shadow", kernelArgs);
+                                                      &forces);
+    launchGpuKernel(kernel, config, deviceStream_, nullptr, "GaMD in-place force correction", kernelArgs);
 }
 
 } // namespace gmx

@@ -34,6 +34,8 @@
 #ifndef GMX_MDTYPES_TYPES_FORCEREC_H
 #define GMX_MDTYPES_TYPES_FORCEREC_H
 
+#include <cmath>
+
 #include <array>
 #include <memory>
 #include <vector>
@@ -175,6 +177,9 @@ struct t_forcerec
     std::array<double, 2> qsum  = { 0 };
     std::array<double, 2> q2sum = { 0 };
     std::array<double, 2> c6sum = { 0 };
+
+    //! 两个拓扑共用原生的净电荷判据，忽略文本输入带来的舍入误差。
+    bool hasNetCharge() const { return std::abs(qsum[0]) > 1e-4 || std::abs(qsum[1]) > 1e-4; }
 
     /* Dispersion correction stuff */
     std::unique_ptr<DispersionCorrection> dispersionCorrection;

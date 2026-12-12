@@ -171,7 +171,7 @@ void GaMDForceShadow::compareAfterGpuCorrection(const int64_t           step,
 
 void GaMDForceShadow::captureBeforeCpuCorrection(ArrayRef<const RVec> forces)
 {
-    // 一次性对照完成前，每步都保留修正前的原始力。
+    // 只为第一次有效修正保存原始力。
     if (!correctionCompared_)
     {
         rawForces_.assign(forces.begin(), forces.end());
@@ -195,7 +195,7 @@ void GaMDForceShadow::compareAfterCpuCorrection(const int64_t        step,
                 logger, "dihedral", step, cpuDihedralForces, deviceDihedralForces_, 0.1, 0.01);
         dihedralCompared_ = true;
     }
-    if (!correctionCompared_)
+    if (!correctionCompared_ && !rawForces_.empty())
     {
         correctedForces_.resize(correctedForces.size());
         gpuExecutor->applyForceCorrectionShadow(

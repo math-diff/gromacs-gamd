@@ -87,6 +87,10 @@ public:
     bool computeEnergy = false;
     //! Whether GPU energy and virial results need to be staged to host this step
     bool stageGpuEnergyAndVirialToHost = false;
+    //! GPU update needs host weights when device buffers omit some potential terms.
+    bool useHostGaMDWeights = false;
+    //! The output copy stream must wait for the previous graph's position and velocity update.
+    bool waitForGpuUpdateBeforeOutput = false;
     //! Whether (any) forces need to be computed this step, not only energies
     bool computeForces = false;
     //! Whether only the MTS combined force buffers are needed and not the separate normal force buffer.
