@@ -187,6 +187,22 @@ void testEnergyAccumulator()
 
 } // namespace
 
+TEST(SimdEnergyAccumulatorTest, PreservesSmallContributionsBetweenLargeOppositeTerms)
+{
+    EnergyAccumulator<false, true> accumulator;
+    accumulator.clearEnergies();
+    // 大项相互抵消后，小项仍应保留，不能在每次累加时就舍入到单精度。
+    for (real energy : { 16777216.0_real, 1.0_real, -16777216.0_real })
+    {
+        accumulator.addCoulombEnergy(0, energy);
+        accumulator.addVdwEnergy(0, -energy);
+    }
+    std::array<real, 1> coulomb, vdw;
+    accumulator.getEnergies(coulomb, vdw);
+    EXPECT_EQ(coulomb[0], 1.0_real);
+    EXPECT_EQ(vdw[0], -1.0_real);
+}
+
 #    if GMX_HAVE_NBNXM_SIMD_4XM
 
 TEST(SimdEnergyAccumulatorTest, SingleEnergyGroupSimd4xM)

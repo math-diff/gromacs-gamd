@@ -251,10 +251,9 @@ private:
     //! VdW energy accumulation buffers for a j-list for one i-cluster
     SimdReal vdwEnergySum_;
 #endif // GMX_SIMD
-    //! Single Coulomb energy accumulation buffer
-    real coulombEnergyReal_;
-    //! Single VdW energy accumulation buffer
-    real vdwEnergyReal_;
+    // 每个线程连续累加许多簇和自能。保留小项，写回最终能量时才转成 real。
+    double coulombEnergyReal_;
+    double vdwEnergyReal_;
 };
 
 /*! \brief Specialized energy accumulator class for energy accumulation with energy groups

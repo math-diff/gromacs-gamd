@@ -102,8 +102,8 @@ void EnergyAccumulator<false, true>::getEnergies(ArrayRef<real> coulombEnergies,
     GMX_ASSERT(gmx::ssize(coulombEnergies) == 1, "Buffer should have size 1");
     GMX_ASSERT(gmx::ssize(vdwEnergies) == 1, "Buffer should have size 1");
 
-    coulombEnergies[0] = coulombEnergyReal_;
-    vdwEnergies[0]     = vdwEnergyReal_;
+    coulombEnergies[0] = static_cast<real>(coulombEnergyReal_);
+    vdwEnergies[0]     = static_cast<real>(vdwEnergyReal_);
 }
 
 EnergyAccumulator<true, true>::EnergyAccumulator(const int numEnergyGroups,
