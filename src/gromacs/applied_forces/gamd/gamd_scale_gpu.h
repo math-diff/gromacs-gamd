@@ -51,6 +51,7 @@ namespace gmx
 
 struct GaMDBiasParameters;
 struct GaMDForceOverrides;
+struct GaMDHistoryStatus;
 
 /*! \brief Device inputs and outputs for one scalar bias evaluation. */
 struct GaMDBiasBuffers
@@ -62,7 +63,7 @@ struct GaMDBiasBuffers
     float*       state;              //!< Energies, force weights and boosts.
     const float* shortRangeVirial;   //!< Short-range force virial.
     const float* dihedralVirial;     //!< Dihedral virial before correction.
-    int*         historyCount;       //!< Null on steps without a deferred record.
+    GaMDHistoryStatus* historyStatus;      //!< Null on steps without a deferred record.
     int          historyCapacity;    //!< Maximum number of records.
     float*       energyHistory;      //!< Per-step interaction energies.
     float*       forceVirialHistory; //!< Corrected force virials in the same order.

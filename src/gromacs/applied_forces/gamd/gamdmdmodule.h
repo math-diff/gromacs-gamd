@@ -99,7 +99,9 @@ public:
     void subscribeToPreProcessingNotifications(MDModulesNotifiers* notifiers) override;
 
     //! Prepares the immutable work description for one step.
-    const GaMDStepPlan& prepareStep(int64_t step, bool pressureCouplingThisStep = false);
+    const GaMDStepPlan& prepareStep(int64_t step,
+                                    bool    pressureCouplingThisStep = false,
+                                    bool    fromCheckpoint           = false);
     //! Returns the host result for the current step.
     const GaMDStepResult& stepResult() const;
     //! Returns the current bias parameters shared by the CPU and GPU evaluators.

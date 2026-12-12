@@ -51,14 +51,27 @@ and ``F_CMAP``. It is not Amber's proper-dihedral-only partition. Changing this
 partition changes both the bias and the meaning of saved statistics, and needs
 separate scientific validation and restart versioning.
 
-.. warning::
+Force-weight limit
+~~~~~~~~~~~~~~~~~~
 
-   The existing runtime clamps each force weight to a minimum of 0.01 without
-   changing the reported bias energy. If that floor is active, the applied
-   force is not the exact gradient of the unmodified bias above. This refactor
-   preserves that compatibility policy and warns on the CPU path. Its physical
-   interpretation and an upstream policy must be agreed before submission;
-   numerical equivalence to this fork is not independent scientific validation.
+Let :math:`d=E-V`, :math:`s_{min}=0.01` and :math:`a=1-s_{min}`. In stages 3
+and 4, when :math:`kd>a`, the applied weight is :math:`s_{min}` and the bias is
+
+.. math::
+
+   B_{\mathrm{train}}(V) = a \left(d-\frac{a}{2k}\right).
+
+This is the tangent at :math:`d=a/k`. Both energy and first derivative match
+the quadratic there. Apply this rule independently to each active component,
+including the inner dihedral bias before computing the total-potential bias.
+Earlier builds clipped the force alone; training samples that hit the limit
+are not equivalent across this change.
+
+Stage 5 keeps the quadratic and rejects a raw weight below 0.01. A deferred
+GPU batch records its first violation on device. In-flight graph work can
+finish before the host observes the error, but no affected frame, checkpoint
+or batch of energies is published. Revisit the training distribution rather
+than using a trajectory after the reported failure.
 
 Statistics and stages
 ---------------------
@@ -111,10 +124,12 @@ directory. Preserve that file together with the TPR.
 The strict legacy parser rejects unknown/duplicate keys, missing values,
 trailing non-comment tokens, invalid ranges, and unaligned averaging windows.
 Input and restart snapshots share stage validation: ``ntave`` must be positive,
-stage lengths must be ordered and window-aligned, and ``ntcmd + nteb`` must fit
+training requires at least two samples per window, stage lengths must be
+ordered and window-aligned, and ``ntcmd + nteb`` must fit
 in a signed 64-bit step counter. Invalid restart windows are rejected.
 With ``irest_gamd=1``, stage controls in ``gamd.in`` may still be omitted or zero;
-the validated restart supplies their stored values.
+the validated restart supplies their stored values. Entering production
+requires a positive force constant for every enabled component.
 The legacy ``debug`` key must be 0 or 1. It is only echoed in the logged
 parameter summary and enables no diagnostics; those use the environment
 variables described below.
@@ -139,9 +154,17 @@ fields, trailing non-comment tokens, invalid values and missing required fields.
 Each candidate is parsed into a complete snapshot before selection; a malformed
 current file can only be replaced by a validated backup matching the checkpoint.
 A valid matching current file does not depend on an unused older backup.
+The native startup mode distinguishes a new segment from a checkpoint
+continuation. A continuation requires a snapshot even in an empty output
+directory. Exact matches take precedence. A one-step lag is admissible only
+if no statistics update is pending; a legacy adaptive step must be replayed
+from its matching checkpoint before proceeding or transferring parameters.
 The reader validates parameters, statistics, window state and saved step.
 It reconciles each text file independently, retaining valid rows and
 regenerating a missing or torn row when the saved step is replayed.
+The terminating newline is part of a complete output row. An unterminated
+numeric row older than the replay step cannot be reconstructed from that
+step; restore the intact file before continuing.
 Stage exports preserve the snapshot paired with the latest native checkpoint
 in ``gamd-restart-prev.dat`` until the next checkpoint replaces it.
 Counters and their text formatting are 64 bit.
@@ -169,7 +192,9 @@ Unsupported configurations are rejected once, before dynamics. All GaMD
 execution modes require ``integrator = md``, ``nstcalcenergy = 1`` (the bias
 uses the raw energies of the current step), and one PP rank without domain
 decomposition. Shell relaxation and flexible constraints require multiple
-force evaluations per step and are unsupported. MTS and ``mdrun -rerun``
+force evaluations per step and are unsupported. Alchemical free-energy
+perturbation is rejected because neither the derivatives nor the foreign
+energies include the bias. MTS and ``mdrun -rerun``
 are rejected. CPU update does not
 provide a distributed GaMD energy/force reduction. The CPU reference path is
 selected with ``-update cpu``. Single-rank CPU runs may still use the engine's
@@ -251,8 +276,8 @@ Verification
 ------------
 
 ``AppliedForcesUnitTest`` contains analytical single/dual-boost values,
-finite-difference checks of the un-clamped biased potential against the force
-composition, threshold branches, population statistics, restart counters, and
+finite-difference checks of the quadratic and training tangent against the
+force composition, threshold branches, population statistics, restart counters, and
 input failures. CPU and CUDA compile the same bias evaluator. Integration
 validation additionally needs numerical GPU shadows, all supported continuation
 ensembles, CUDA memory checking, and matched production-equivalent benchmarks.

@@ -410,6 +410,13 @@ GaMDExecutionMode selectGaMDExecutionMode(const t_inputrec& inputrec,
     {
         GMX_THROW(InconsistentInputError("GaMD does not support mdrun -rerun."));
     }
+    // 目前只计算当前态的偏置，没有为自由能导数和其他 lambda 态计算对应的偏置。
+    if (inputrec.efep != FreeEnergyPerturbationType::No)
+    {
+        GMX_THROW(InconsistentInputError(
+                "GaMD does not support free-energy perturbation: dH/dlambda and foreign-lambda "
+                "energies do not include the bias. Set free-energy = no or disable GaMD."));
+    }
     // 偏置使用当前步的原始能量，所以每一步都必须计算能量。
     if (inputrec.nstcalcenergy != 1)
     {

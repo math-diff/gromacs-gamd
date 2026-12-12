@@ -66,6 +66,13 @@ enum class GaMDStage : int
     Production = 5
 };
 
+//! A CUDA graph batch is valid until the first sub-floor production weight.
+struct GaMDHistoryStatus
+{
+    int count;             //!< Number of samples in this batch.
+    int firstUnsafeSample; //!< One-based slot, zero if the batch is valid.
+};
+
 //! 给设备数组的六个位置命名，保持已有 CUDA 缓冲区布局不变。
 enum GaMDDeviceStateIndex
 {

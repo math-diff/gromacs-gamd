@@ -87,9 +87,9 @@ __global__ void gamdProductionScaleKernel(const GaMDBiasBuffers    buffers,
     // 图重放时也由设备分配槽位。越界时保留计数，回传时由现有容量检查报错。
     int    sampleIndex = -1;
     float* sample      = nullptr;
-    if (buffers.historyCount != nullptr)
+    if (buffers.historyStatus != nullptr)
     {
-        sampleIndex = atomicAdd(buffers.historyCount, 1);
+        sampleIndex = atomicAdd(&buffers.historyStatus->count, 1);
         if (sampleIndex < buffers.historyCapacity)
         {
             sample = buffers.energyHistory + sampleIndex * F_NRE;
@@ -130,6 +130,22 @@ __global__ void gamdProductionScaleKernel(const GaMDBiasBuffers    buffers,
                 parameters, gm_gamdState[c_gaMDPotentialEnergy], gm_gamdState[c_gaMDDihedralEnergy]);
     }
 
+    // 延后步仅在生产阶段使用。第一处越界要跨图重放保留到主机检查，后续步不能覆盖。
+    if (sample != nullptr)
+    {
+        auto& unsafe = buffers.historyStatus->firstUnsafeSample;
+        if (unsafe == 0 && (result.scaleP < c_gaMDScaleFloor || result.scaleD < c_gaMDScaleFloor))
+        {
+            unsafe = sampleIndex + 1;
+        }
+        if (unsafe != 0)
+        {
+            // 已排队的图不能撤回。停止施加偏置，不再记录样本；主机在输出前拒绝整批。
+            gm_gamdState[c_gaMDPotentialScale] = 1.0F;
+            gm_gamdState[c_gaMDDihedralScale]  = 1.0F;
+            return;
+        }
+    }
     gm_gamdState[c_gaMDPotentialScale] = static_cast<float>(fmax(c_gaMDScaleFloor, result.scaleP));
     gm_gamdState[c_gaMDDihedralScale]  = static_cast<float>(fmax(c_gaMDScaleFloor, result.scaleD));
     gm_gamdState[c_gaMDPotentialBoost] = static_cast<float>(result.boostP);

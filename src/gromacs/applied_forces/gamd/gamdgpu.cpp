@@ -39,6 +39,8 @@
 
 #include "gmxpre.h"
 
+#include <cinttypes>
+
 #include <algorithm>
 
 #include "gromacs/gpu_utils/device_stream.h"
@@ -119,11 +121,11 @@ GaMDGpuExecutor::Impl::Impl(const bool           useGpuResidentGaMD,
         {
             allocateDeviceBuffer(&d_gamdEnergyHistory_, sc_historyCapacity * F_NRE, deviceContext_);
             allocateDeviceBuffer(&d_gamdForceVirialHistory_, sc_historyCapacity * DIM * DIM, deviceContext_);
-            allocateDeviceBuffer(&d_gamdEnergyHistoryCount_, 1, deviceContext_);
-            clearDeviceBufferAsync(&d_gamdEnergyHistoryCount_, 0, 1, deviceStream_);
+            allocateDeviceBuffer(&d_gamdHistoryStatus_, 1, deviceContext_);
+            clearDeviceBufferAsync(&d_gamdHistoryStatus_, 0, 1, deviceStream_);
             h_gamdEnergyHistory_.resize(sc_historyCapacity * F_NRE);
             h_gamdForceVirialHistory_.resize(sc_historyCapacity * DIM * DIM);
-            h_gamdEnergyHistoryCount_.resize(1);
+            h_gamdHistoryStatus_.resize(1);
         }
         if (gamdEnergyShadowDiagnosticsEnabled_)
         {
@@ -153,7 +155,7 @@ GaMDGpuExecutor::Impl::~Impl()
     freeDeviceBuffer(&d_gamdPmeEnergy_);
     freeDeviceBuffer(&d_gamdEnergyHistory_);
     freeDeviceBuffer(&d_gamdForceVirialHistory_);
-    freeDeviceBuffer(&d_gamdEnergyHistoryCount_);
+    freeDeviceBuffer(&d_gamdHistoryStatus_);
     freeDeviceBuffer(&d_updateMasses_);
     freeDeviceBuffer(&d_updateTemperatureGroups_);
     freeDeviceBuffer(&d_updateConstraintVirialHistory_);
@@ -628,11 +630,37 @@ GaMDStepResult GaMDGpuExecutor::energyDiagnostics()
     return impl_->energyDiagnostics();
 }
 
-GaMDHistoryBatch GaMDGpuExecutor::Impl::takeHistory()
+int GaMDGpuExecutor::Impl::checkedHistorySize(int64_t lastStep)
+{
+    // 用同一次小回传检查容量和权重，不在每个积分步同步 CPU。
+    copyFromDeviceBuffer(
+            h_gamdHistoryStatus_.data(), &d_gamdHistoryStatus_, 0, 1, deviceStream_, GpuApiCallBehavior::Sync, nullptr);
+    const auto& status = h_gamdHistoryStatus_[0];
+    GMX_RELEASE_ASSERT(status.count <= sc_historyCapacity,
+                       "Deferred GaMD energy history exceeded its fixed capacity");
+    if (status.firstUnsafeSample != 0)
+    {
+        const int64_t failedStep = lastStep - status.count + status.firstUnsafeSample;
+        GMX_THROW(SimulationInstabilityError(
+                formatString("GaMD production stopped at step %" PRId64
+                             ": GPU raw force weight is below "
+                             "the 0.01 safety floor. Discarding the uncommitted batch. Check "
+                             "equilibration and retrain.",
+                             failedStep)));
+    }
+    return status.count;
+}
+
+void GaMDGpuExecutor::checkHistoryBeforeOutput(int64_t lastStep)
+{
+    impl_->checkedHistorySize(lastStep);
+}
+
+GaMDHistoryBatch GaMDGpuExecutor::Impl::takeHistory(int64_t lastStep)
 {
     // 保持原来的两条流的读取顺序，在返回之前统一检查四组记录。
     GaMDHistoryBatch history;
-    history.energySamples     = takeGamdEnergyHistory();
+    history.energySamples     = takeGamdEnergyHistory(checkedHistorySize(lastStep));
     history.forceVirials      = takeGamdForceVirialHistory(history.energySamples.size());
     history.constraintVirials = takeUpdateConstraintVirialHistory();
     history.kineticEnergy     = takeUpdateKineticEnergyHistory();
@@ -646,9 +674,9 @@ GaMDHistoryBatch GaMDGpuExecutor::Impl::takeHistory()
     return history;
 }
 
-GaMDHistoryBatch GaMDGpuExecutor::takeHistory()
+GaMDHistoryBatch GaMDGpuExecutor::takeHistory(int64_t lastStep)
 {
-    return impl_->takeHistory();
+    return impl_->takeHistory(lastStep);
 }
 
 void GaMDGpuExecutor::initializeUpdateHistory(const int numTemperatureGroups, const DeviceStream& updateStream)

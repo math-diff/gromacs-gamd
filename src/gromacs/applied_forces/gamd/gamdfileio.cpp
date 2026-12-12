@@ -48,6 +48,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gromacs/math/units.h"
@@ -161,7 +162,11 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int64_t* ste
  * rebuilt to contain exactly one complete row per step through savedStep.
  * Re-running this repair after another interruption is safe and idempotent. */
 /*! \internal \brief Atomically retains complete unique output rows through the checkpoint step. */
-bool reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t savedStep, const MDLogger& logger)
+bool reconcileGaMDTextFile(const char*     filename,
+                           int             expectedColumns,
+                           int64_t         savedStep,
+                           int64_t         replayStep,
+                           const MDLogger& logger)
 {
     if (!fileExists(filename))
     {
@@ -179,8 +184,9 @@ bool reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t sa
     std::string                    line;
     while (input.readLine(&line))
     {
-        // 只去掉 getline 原来去掉的换行符，保留原记录的空格和 CR。
-        if (!line.empty() && line.back() == '\n')
+        // 即使最后一个数字还能解析，缺少写入器的行末换行也可能意味着它被截短。
+        const bool terminated = !line.empty() && line.back() == '\n';
+        if (terminated)
         {
             line.pop_back();
         }
@@ -207,6 +213,22 @@ bool reconcileGaMDTextFile(const char* filename, int expectedColumns, int64_t sa
         if (rowStep > savedStep)
         {
             futureRows++;
+            continue;
+        }
+        if (!terminated)
+        {
+            // 本步可由重放重新生成；以前的样本无法重算，保留原文件并要求恢复。
+            if (rowStep < replayStep && rowsByStep.count(rowStep) == 0)
+            {
+                GMX_THROW(InconsistentInputError(
+                        formatString("Incomplete GaMD row in %s at step %" PRId64
+                                     " predates checkpoint step %" PRId64
+                                     ". Restore the intact file before continuing.",
+                                     filename,
+                                     rowStep,
+                                     replayStep)));
+            }
+            malformedRows++;
             continue;
         }
         if (!rowsByStep.emplace(rowStep, line).second)
@@ -635,104 +657,87 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char* filename, std::
     return state;
 }
 
+//! A legacy step-start snapshot must replay its pending statistics sample.
+bool canContinueAfter(const std::optional<GaMDRestartState>& state, int64_t step)
+{
+    return state && step > 0 && state->savedStep == step - 1
+           && (state->productionRestart || state->version == 4
+               || !gaMDUpdatesStatistics(state->parameters.stageAt(state->savedStep)));
+}
+
 } // namespace
 
-void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
+void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
 {
-    if (restartLoadAttempted_)
-    {
-        return;
-    }
-
-    const bool explicitProductionRestart = (parameters_.restartMode != 0);
-
-    // 只尝试一次：
-    // - fresh run 若从 step 0 开始，不要后面误加载旧文件
-    // - continue run 第一调用通常就是 step > 0，会在这里加载
-    // - irest_gamd 模式允许从新模拟的首步直接加载
-    restartLoadAttempted_ = true;
-
-    if (step <= 0 && !explicitProductionRestart)
+    const bool explicitProductionRestart = parameters_.restartMode != 0;
+    // 步号本身不能区分新任务和原生续跑。新任务不得误接旧输出。
+    if (!fromCheckpoint)
     {
         if (fileExists("gamd-reweight.dat") || fileExists("gamd-para.dat")
-            || fileExists("gamd-restart.dat") || fileExists("gamd-restart-prev.dat"))
+            || (!explicitProductionRestart
+                && (fileExists("gamd-restart.dat") || fileExists("gamd-restart-prev.dat"))))
         {
             GMX_THROW(InconsistentInputError(
                     "A fresh GaMD run found existing GaMD output/restart files in the working "
-                    "directory. Refusing to append unrelated data; use a clean directory or "
-                    "continue with the matching checkpoint."));
+                    "directory. Use a clean directory or continue with the matching checkpoint."));
         }
-        return;
+        if (!explicitProductionRestart)
+        {
+            if (step > parameters_.conventionalPrepEnd + 1)
+            {
+                GMX_THROW(InconsistentInputError(
+                        "GaMD init-step skips training samples. Start before training, continue "
+                        "with a matching checkpoint, or supply a trained restart with "
+                        "irest_gamd=1."));
+            }
+            return;
+        }
     }
+
+    const char* restartFilename = "gamd-restart.dat";
     std::string currentError;
-    std::optional<GaMDRestartState> currentState = readGaMDRestartState("gamd-restart.dat", &currentError);
-    const bool currentMatches =
-            currentState && (currentState->savedStep == step || currentState->savedStep == step - 1);
-    std::string                     previousError;
-    std::optional<GaMDRestartState> previousState;
-    if (!currentMatches && step > 0)
+    auto        state = readGaMDRestartState(restartFilename, &currentError);
+    if (fromCheckpoint && (!state || state->savedStep != step))
     {
-        previousState = readGaMDRestartState("gamd-restart-prev.dat", &previousError);
-    }
-    const bool previousMatches =
-            previousState && (previousState->savedStep == step || previousState->savedStep == step - 1);
-    const bool checkpointContinuation = step > 0 && (currentMatches || previousMatches);
-
-    const char*             restartFilename = "gamd-restart.dat";
-    const GaMDRestartState* selectedState   = nullptr;
-    if (explicitProductionRestart && !checkpointContinuation)
-    {
-        if (fileExists("gamd-reweight.dat") || fileExists("gamd-para.dat"))
+        // 先选与原生检查点完全匹配的文件，再考虑已结算的前一步。
+        std::string previousError;
+        auto        previous = readGaMDRestartState("gamd-restart-prev.dat", &previousError);
+        if (previous
+            && (previous->savedStep == step
+                || (!canContinueAfter(state, step) && canContinueAfter(previous, step))))
         {
-            GMX_THROW(InconsistentInputError(formatString(
-                    "irest_gamd found existing output but no GaMD restart matches continued step "
-                    "%" PRId64 ".",
-                    step)));
+            preservePreviousRestart_ = true;
+            restartFilename          = "gamd-restart-prev.dat";
+            state                    = std::move(previous);
+            GMX_LOG(diagnostics_.logger().warning)
+                    .asParagraph()
+                    .appendTextFormatted(
+                            "[GaMD WARNING] Current restart does not match checkpoint step %" PRId64
+                            "; using validated %s saved_step=%" PRId64 ". %s\n",
+                            step,
+                            restartFilename,
+                            state->savedStep,
+                            currentError.c_str());
         }
-        if (!currentState)
+        else if (!canContinueAfter(state, step))
         {
-            GMX_THROW(InconsistentInputError(formatString(
-                    "GaMD restart '%s' is missing or invalid: %s", restartFilename, currentError.c_str())));
+            GMX_THROW(InconsistentInputError(
+                    formatString("No valid GaMD restart matches checkpoint step %" PRId64
+                                 ". Restore the matching "
+                                 "GaMD snapshot. A legacy statistics step must be replayed from "
+                                 "its own checkpoint. %s %s",
+                                 step,
+                                 currentError.c_str(),
+                                 previousError.c_str())));
         }
-        selectedState = &currentState.value();
     }
-    else if (currentMatches)
+    if (!state)
     {
-        selectedState = &currentState.value();
-    }
-    else if (previousMatches)
-    {
-        // 从上一份恢复后，即使又在提交 .cpt 前中断，这份记录仍然可用。
-        preservePreviousRestart_ = true;
-        restartFilename = "gamd-restart-prev.dat";
-        selectedState   = &previousState.value();
-        GMX_LOG(diagnostics_.logger().warning)
-                .asParagraph()
-                .appendTextFormatted(
-                        "[GaMD WARNING] Current restart does not match checkpoint step %" PRId64
-                        "; using validated %s saved_step=%" PRId64 ". %s\n",
-                        step,
-                        restartFilename,
-                        selectedState->savedStep,
-                        currentError.c_str());
-    }
-    else
-    {
-        const bool haveArtifacts = fileExists("gamd-reweight.dat") || fileExists("gamd-para.dat")
-                                   || fileExists("gamd-restart.dat")
-                                   || fileExists("gamd-restart-prev.dat");
-        if (haveArtifacts || !currentError.empty() || !previousError.empty())
-        {
-            GMX_THROW(InconsistentInputError(formatString(
-                    "No valid GaMD restart matches first continued step %" PRId64 ". %s %s",
-                    step,
-                    currentError.c_str(),
-                    previousError.c_str())));
-        }
-        return;
+        GMX_THROW(InconsistentInputError(formatString(
+                "GaMD restart '%s' is missing or invalid: %s", restartFilename, currentError.c_str())));
     }
 
-    const GaMDRestartState& savedState      = *selectedState;
+    const GaMDRestartState& savedState      = *state;
     const GaMDParameters&   savedParameters = savedState.parameters;
     const bool              physicsParamsMismatch =
             (savedParameters.boostType != parameters_.boostType
@@ -761,6 +766,10 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                              parameters_.restartMode)));
     }
 
+    if (fromCheckpoint && savedState.productionRestart && parameters_.stageAt(step) != GaMDStage::Production)
+    {
+        GMX_THROW(InconsistentInputError("Continue this production checkpoint with irest_gamd=1."));
+    }
     // 转生产直接使用步末统计。只有原轨迹从相同步号重算时才重放步首偏置。
     if (!explicitProductionRestart && savedState.version == 4 && savedState.savedStep == step)
     {
@@ -799,16 +808,13 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                     restartNtcmd)));
         }
 
-        // 旧程序在结算前保存，最后一个未完成的窗口无法只靠快照还原。
+        // 显式转入生产也不能跳过旧版尚未结算的样本。
         if (savedState.version < 4 && !restartFileIsProductionRestart
-            && savedState.savedStep == restartNtcmd + restartNteb)
+            && gaMDUpdatesStatistics(savedParameters.stageAt(savedState.savedStep)))
         {
-            GMX_LOG(diagnostics_.logger().warning)
-                    .asParagraph()
-                    .appendText(
-                            "This legacy GaMD snapshot may lack the final adaptive sample. "
-                            "To include it, continue the matching checkpoint with irest_gamd=0 "
-                            "through the first production step before transferring parameters.");
+            GMX_THROW(InconsistentInputError(
+                    "This legacy GaMD snapshot lacks the saved adaptive sample. Replay its "
+                    "matching checkpoint with irest_gamd=0 before transferring parameters."));
         }
 
         // In irest_gamd mode the stage-control counters can be omitted from
@@ -840,7 +846,7 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                         "from gamd.in and uses the values stored in gamd-restart.dat.\n",
                         parameters_.restartMode);
 
-        if (!checkpointContinuation && savedState.savedStep < restartNtcmd + restartNteb)
+        if (!fromCheckpoint && savedState.savedStep < restartNtcmd + restartNteb)
         {
             GMX_LOG(diagnostics_.logger().warning)
                     .asParagraph()
@@ -856,7 +862,7 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
                             restartNtcmd + restartNteb);
         }
 
-        if (checkpointContinuation)
+        if (fromCheckpoint)
         {
             GMX_LOG(diagnostics_.logger().info)
                     .asParagraph()
@@ -898,13 +904,13 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step)
     }
 
     // 两种续跑都要分别确认文本末行；一份文件完整不代表另一份也完整。
-    if (checkpointContinuation)
+    if (fromCheckpoint)
     {
-        if (reconcileGaMDTextFile("gamd-reweight.dat", 9, savedState.savedStep, diagnostics_.logger()))
+        if (reconcileGaMDTextFile("gamd-reweight.dat", 9, savedState.savedStep, step, diagnostics_.logger()))
         {
             retainedReweightStep_ = savedState.savedStep;
         }
-        if (reconcileGaMDTextFile("gamd-para.dat", 17, savedState.savedStep, diagnostics_.logger()))
+        if (reconcileGaMDTextFile("gamd-para.dat", 17, savedState.savedStep, step, diagnostics_.logger()))
         {
             retainedParameterStep_ = savedState.savedStep;
         }

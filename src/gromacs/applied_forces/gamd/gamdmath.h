@@ -102,7 +102,24 @@ __host__ __device__
     return energies[F_PDIHS] + energies[F_RBDIHS] + energies[F_FOURDIHS] + energies[F_CMAP];
 }
 
-/*! \brief Evaluate the existing GaMD potential and its raw force weights.
+//! The quadratic and its tangent meet at the training force floor.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+        inline double
+        gaMDBoostEnergy(GaMDStage stage, double energyDifference, double forceConstant, double rawScale)
+{
+    // 训练中低于下限时沿切线继续，保证实际受力仍是记录势能的负梯度。
+    if (stage != GaMDStage::Production && rawScale < c_gaMDScaleFloor)
+    {
+        constexpr double slope = 1.0 - c_gaMDScaleFloor;
+        const double     join  = slope / forceConstant;
+        return slope * (energyDifference - 0.5 * join);
+    }
+    return 0.5 * forceConstant * energyDifference * energyDifference;
+}
+
+/*! \brief Evaluate the GaMD potential and its raw force weights.
  *
  * \param[in] parameters Validated boost mode, stage, thresholds, and constants.
  * \param[in] potentialEnergy Unbiased total potential energy, in kJ/mol.
@@ -131,8 +148,8 @@ __host__ __device__
     if (gaMDUsesDihedralBoost(parameters.boostType) && dihedralEnergy < parameters.thresholdD)
     {
         const double energyDifference = parameters.thresholdD - dihedralEnergy;
-        result.boostD                 = 0.5 * parameters.kD * energyDifference * energyDifference;
         result.scaleD                 = 1.0 - parameters.kD * energyDifference;
+        result.boostD = gaMDBoostEnergy(parameters.stage, energyDifference, parameters.kD, result.scaleD);
     }
 
     double totalEnergyForPotentialBoost = potentialEnergy;
@@ -144,8 +161,8 @@ __host__ __device__
     if (gaMDUsesPotentialBoost(parameters.boostType) && totalEnergyForPotentialBoost < parameters.thresholdP)
     {
         const double energyDifference = parameters.thresholdP - totalEnergyForPotentialBoost;
-        result.boostP                 = 0.5 * parameters.kP * energyDifference * energyDifference;
         result.scaleP                 = 1.0 - parameters.kP * energyDifference;
+        result.boostP = gaMDBoostEnergy(parameters.stage, energyDifference, parameters.kP, result.scaleP);
     }
     return result;
 }

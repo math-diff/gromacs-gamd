@@ -505,11 +505,11 @@ void GaMDGpuExecutor::Impl::launchEnergyReduction(const GaMDBiasParameters& para
     if (recordEnergySample)
     {
         GMX_ASSERT(useGpuResidentGaMD_ && d_gamdEnergyHistory_ && d_gamdForceVirialHistory_
-                           && d_gamdEnergyHistoryCount_,
+                           && d_gamdHistoryStatus_,
                    "Deferred GaMD buffers must be bound together");
         buffers.shortRangeVirial   = d_gamdShortRangeVirial_;
         buffers.dihedralVirial     = d_gamdDihedralVirial_;
-        buffers.historyCount       = d_gamdEnergyHistoryCount_;
+        buffers.historyStatus      = d_gamdHistoryStatus_;
         buffers.historyCapacity    = sc_historyCapacity;
         buffers.energyHistory      = d_gamdEnergyHistory_;
         buffers.forceVirialHistory = d_gamdForceVirialHistory_;
@@ -539,19 +539,8 @@ GaMDStepResult GaMDGpuExecutor::Impl::energyDiagnostics()
     };
 }
 
-std::vector<std::array<real, F_NRE>> GaMDGpuExecutor::Impl::takeGamdEnergyHistory()
+std::vector<std::array<real, F_NRE>> GaMDGpuExecutor::Impl::takeGamdEnergyHistory(const int sampleCount)
 {
-    GMX_ASSERT(useGpuResidentGaMD_, "Deferred GaMD energy history requested while disabled");
-    copyFromDeviceBuffer(h_gamdEnergyHistoryCount_.data(),
-                         &d_gamdEnergyHistoryCount_,
-                         0,
-                         1,
-                         deviceStream_,
-                         GpuApiCallBehavior::Sync,
-                         nullptr);
-    const int sampleCount = h_gamdEnergyHistoryCount_[0];
-    GMX_RELEASE_ASSERT(sampleCount <= sc_historyCapacity,
-                       "Deferred GaMD energy history exceeded its fixed capacity");
     if (sampleCount == 0)
     {
         return {};
@@ -570,7 +559,7 @@ std::vector<std::array<real, F_NRE>> GaMDGpuExecutor::Impl::takeGamdEnergyHistor
     {
         std::copy_n(h_gamdEnergyHistory_.data() + sample * F_NRE, F_NRE, samples[sample].begin());
     }
-    clearDeviceBufferAsync(&d_gamdEnergyHistoryCount_, 0, 1, deviceStream_);
+    clearDeviceBufferAsync(&d_gamdHistoryStatus_, 0, 1, deviceStream_);
     return samples;
 }
 

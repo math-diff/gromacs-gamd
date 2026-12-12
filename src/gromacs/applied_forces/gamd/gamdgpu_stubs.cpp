@@ -120,7 +120,9 @@ GaMDStepResult GaMDGpuExecutor::energyDiagnostics()
     return {};
 }
 
-GaMDHistoryBatch GaMDGpuExecutor::takeHistory()
+void GaMDGpuExecutor::checkHistoryBeforeOutput(int64_t) {}
+
+GaMDHistoryBatch GaMDGpuExecutor::takeHistory(int64_t)
 {
     return {};
 }

@@ -90,7 +90,7 @@ GaMDStage GaMDParameters::stageAt(int64_t step) const
     return GaMDStage::Production;
 }
 
-const GaMDStepPlan& GaMDRuntime::prepareStep(int64_t step, bool pressureCouplingThisStep)
+const GaMDStepPlan& GaMDRuntime::prepareStep(int64_t step, bool pressureCouplingThisStep, bool fromCheckpoint)
 {
     if (stepPlan_.step == step)
     {
@@ -98,15 +98,31 @@ const GaMDStepPlan& GaMDRuntime::prepareStep(int64_t step, bool pressureCoupling
     }
 
     // 严格校验保证 igamd 为 1、2 或 3，之后各处都不再检查“未启用”。
-    loadParameters();
-    loadRestartStateIfNeeded(step);
+    if (!parametersLoaded_)
+    {
+        loadParameters();
+        loadRestartStateIfNeeded(step, fromCheckpoint);
+    }
 
     // Current-step GaMD applies the final force correction later in do_force(),
     // after raw energies and raw listed forces for the current coordinates are available.
     stepResult_               = {};
     stepPlan_.step            = step;
     stepPlan_.bias.boostType  = parameters_.boostType;
-    stepPlan_.bias.stage      = parameters_.stageAt(step);
+    const GaMDStage stage     = parameters_.stageAt(step);
+    // 从训练或快照首次进入生产时，所有启用的偏置都必须已得到有效力常数。
+    if (stage == GaMDStage::Production && stepPlan_.bias.stage != GaMDStage::Production
+        && !diagnostics_.forceOverrides().enabled)
+    {
+        if ((gaMDUsesPotentialBoost(parameters_.boostType) && potentialStatistics_.forceConstant <= 0)
+            || (gaMDUsesDihedralBoost(parameters_.boostType) && dihedralStatistics_.forceConstant <= 0))
+        {
+            GMX_THROW(InconsistentInputError(
+                    "GaMD production requires a positive trained force constant for each enabled "
+                    "boost. Check the restart and the energy variation in the training windows."));
+        }
+    }
+    stepPlan_.bias.stage = stage;
     // 同一步续跑要用当初求力的参数；下一步再用已经更新好的统计量。
     if (step != replayStep_)
     {
@@ -200,7 +216,19 @@ double GaMDRuntime::validateAndClampScale(const char* label,
                              forceConstant)));
     }
 
-    if (rawScale <= c_gaMDScaleFloor && !*warnedAtFloor)
+    // 生产阶段不允许用截断力配原二次势；诊断覆盖值不属于实际偏置。
+    if (rawScale < c_gaMDScaleFloor && stepPlan_.bias.stage == GaMDStage::Production
+        && !diagnostics_.forceOverrides().enabled)
+    {
+        GMX_THROW(SimulationInstabilityError(formatString(
+                "GaMD production stopped at step %" PRId64
+                ": %s raw force weight %.17g is below "
+                "the 0.01 safety floor. Check equilibration and retrain before continuing.",
+                step,
+                label,
+                rawScale)));
+    }
+    if (rawScale < c_gaMDScaleFloor && !*warnedAtFloor)
     {
         GMX_LOG(diagnostics_.logger().warning)
                 .asParagraph()
@@ -209,8 +237,8 @@ double GaMDRuntime::validateAndClampScale(const char* label,
                         "at step %" PRId64
                         ": raw_weight=%.17g, energy=%.17g kJ/mol, E=%.17g "
                         "kJ/mol, k=%.17g (kJ/mol)^-1. The applied weight is clamped to "
-                        "0.01. Inspect equilibration and GaMD parameters before using this "
-                        "trajectory for production analysis.\n\n",
+                        "0.01. During training the boost energy follows the tangent at this "
+                        "limit.\n\n",
                         label,
                         step,
                         rawScale,

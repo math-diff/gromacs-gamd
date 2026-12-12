@@ -106,11 +106,6 @@ std::string gaMDStageParameterError(const GaMDParameters& parameters)
 
 void GaMDRuntime::loadParameters()
 {
-    if (parametersLoaded_)
-    {
-        return;
-    }
-
     if (!File::exists("gamd.in", File::returnFalseOnError))
     {
         GMX_THROW(FileIOError(
@@ -311,6 +306,12 @@ void GaMDRuntime::loadParameters()
         if (!stageError.empty())
         {
             GMX_THROW(InvalidInputError(stageError));
+        }
+        // 单个样本的标准差恒为零。只约束训练输入，旧生产快照不再用窗口估计参数。
+        if (parameters_.averagingWindow == 1)
+        {
+            GMX_THROW(InvalidInputError(
+                    "GaMD training requires ntave >= 2 to estimate the energy deviation."));
         }
     }
 

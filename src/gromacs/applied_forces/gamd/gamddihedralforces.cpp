@@ -107,6 +107,7 @@ void calculateGaMDDihedralListedForces(const InteractionDefinitions&   interacti
         }
         else
         {
+            // 跨周期边界的二面角还要累加平移力，否则原子力正确、压力却会随折回位置改变。
             calculateSimpleBond(forceType,
                                 interactionList.size(),
                                 interactionList.iatoms.data(),
@@ -122,7 +123,7 @@ void calculateGaMDDihedralListedForces(const InteractionDefinitions&   interacti
                                 forceCalculationData->disres,
                                 forceCalculationData->orires.get(),
                                 globalAtomIndices,
-                                BondedKernelFlavor::ForcesNoSimd);
+                                BondedKernelFlavor::ForcesAndVirialAndEnergy);
         }
 
         inc_nrnb(operationCounter,

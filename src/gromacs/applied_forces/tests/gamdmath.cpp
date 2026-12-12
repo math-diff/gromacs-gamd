@@ -131,6 +131,31 @@ TEST(GaMDMathTest, BiasGradientMatchesForceComposition)
     }
 }
 
+TEST(GaMDMathTest, TrainingTangentMatchesClampedForcesAndFeedsTheOuterBoost)
+{
+    for (GaMDStage stage : { GaMDStage::BoostPreparation, GaMDStage::BoostStatistics })
+    {
+        constexpr double delta = 1e-5;
+        // 两层都越界时，对完整势能独立求导，二面角项还要乘外层权重。
+        const GaMDBiasParameters dual{ 3, stage, 28.0, 0.1, 22.0, 0.1 };
+        const auto               result = evaluateGaMDBias(dual, 10.0, 10.0);
+        EXPECT_NEAR(result.boostD, 6.9795, 1e-12);
+        EXPECT_NEAR(result.boostP, 0.99 * (28.0 - 10.0 - 6.9795 - 4.95), 1e-12);
+        const auto   lower      = evaluateGaMDBias(dual, 10.0 - delta, 10.0 - delta);
+        const auto   upper      = evaluateGaMDBias(dual, 10.0 + delta, 10.0 + delta);
+        const double derivative = 1.0 + (upper.totalBoost() - lower.totalBoost()) / (2 * delta);
+        EXPECT_NEAR(derivative, 0.01 * 0.01, 1e-8);
+
+        // 检查切点两侧的势能及一阶导数连续。
+        const GaMDBiasParameters single{ 1, stage, 22.0, 0.1, 0, 0 };
+        const auto               below = evaluateGaMDBias(single, 12.1 - delta, 0);
+        const auto               above = evaluateGaMDBias(single, 12.1 + delta, 0);
+        EXPECT_NEAR(below.boostP, 4.9005 + 0.99 * delta, 1e-12);
+        EXPECT_NEAR(above.boostP, 0.05 * (9.9 - delta) * (9.9 - delta), 1e-12);
+        EXPECT_NEAR(1.0 + (above.boostP - below.boostP) / (2 * delta), 0.01, 1e-6);
+    }
+}
+
 TEST(GaMDMathTest, EvaluatorLeavesSafetyFloorToTheCaller)
 {
     const GaMDBiasParameters parameters{ 1, GaMDStage::Production, 10.0, 0.2, 0.0, 0.0 };

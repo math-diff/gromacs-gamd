@@ -1147,7 +1147,8 @@ void gmx::LegacySimulator::do_md()
             const bool cRescaleCouplingThisStep =
                     ir->pressureCouplingOptions.epc == PressureCoupling::CRescale
                     && do_per_step(step, ir->pressureCouplingOptions.nstpcouple);
-            gaMDModule_->prepareStep(step, cRescaleCouplingThisStep);
+            gaMDModule_->prepareStep(
+                    step, cRescaleCouplingThisStep, startingBehavior_ != StartingBehavior::NewSimulation);
             // 运行长度提示只需在第一步、参数读入之后检查一次。
             if (bFirstStep)
             {
@@ -1237,7 +1238,6 @@ void gmx::LegacySimulator::do_md()
         const bool doInterSimSignal = simulationsShareState && do_per_step(step, nstSignalComm);
         if (useGpuResidentGaMD)
         {
-            runScheduleWork_->stepWork.useHostGaMDWeights = hostEnergyTerms;
             // 搜索步已经等过更新。其余输出步只排入一次流等待，不必排空整批能量。
             runScheduleWork_->stepWork.waitForGpuUpdateBeforeOutput =
                     usedMdGpuGraphLastStep && !bNS
@@ -1256,6 +1256,9 @@ void gmx::LegacySimulator::do_md()
                                         || diagnosticHostState || historyBufferIsFull
                                         || gaMDModule_->requiresHostEnergyThisStep(step);
             runScheduleWork_->stepWork.stageGpuEnergyAndVirialToHost = needHostEnergy;
+            // 回传步复用已经通过检查的完整主机权重；显式影子对照仍独立计算设备结果。
+            runScheduleWork_->stepWork.useHostGaMDWeights =
+                    hostEnergyTerms || (needHostEnergy && !diagnosticHostState);
 
             if (bFirstStep)
             {
@@ -1544,13 +1547,18 @@ void gmx::LegacySimulator::do_md()
                 stateGpu->copyForcesFromGpu(f.view().force(), AtomLocality::Local);
                 stateGpu->waitForcesReadyOnHost(AtomLocality::Local);
             }
+            // 单独输出轨迹时只读批次状态。若图中有权重越界，不得写出受影响的帧。
+            if (deferGaMDHostWork && (writeCoordinates || writeVelocities))
+            {
+                gaMDModule_->gpuExecutor()->checkHistoryBeforeOutput(step);
+            }
             // 先补齐延后的 EDR 和文本记录，再写 GaMD 快照，最后才允许 .cpt 提交。
             if (useGpuResidentGaMD && !deferGaMDHostWork)
             {
                 GaMDHistoryBatch history;
                 if (!deferredPressureBoxes.empty())
                 {
-                    history = gaMDModule_->gpuExecutor()->takeHistory();
+                    history = gaMDModule_->gpuExecutor()->takeHistory(step - 1);
                     // 写检查点前先恢复上一整步和半步。单个 PP rank 的设备归约已覆盖全部原子，
                     // 也要更新步号，否则 compute_globals 会用新半步覆盖刚恢复的值。
                     const auto& previous = history.kineticEnergy.lastStep;

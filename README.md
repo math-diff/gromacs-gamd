@@ -219,11 +219,30 @@ sampling. `ntcmdprep`, `ntcmd`, `ntebprep`, and `nteb` must all be multiples of
 ```text
 0 <= ntcmdprep < ntcmd
 0 <= ntebprep  < nteb
-ntave > 0
+ntave >= 2
 ```
 
 `reweight_nst` must be positive. `para_nst = 0` disables parameter-history
 output; a positive value selects its step interval.
+
+Training needs at least two samples per window and a positive trained force
+constant for each requested boost before production. A new adaptive run
+cannot start after the first statistics sample. Use the matching checkpoint
+to continue training; use a trained snapshot to start a new production run.
+
+### When a force weight falls below 0.01
+
+In stages 3 and 4, the bias follows the tangent to the quadratic at this
+limit. The weight stays at 0.01, and the reported energy has the correct
+slope. In dual mode the resulting dihedral bias feeds the outer boost.
+
+Stage 5 stops instead of accepting a clipped weight. The GPU rejects the
+uncommitted batch at the next host check, including before a trajectory
+frame or checkpoint. The diagnostic identifies the first offending step.
+Check the training distribution and parameters before restarting. Do not
+reuse samples from an older run that reported a clipped production weight.
+If the previous training encountered the floor, retrain with this version
+for a consistent energy history.
 
 ## NPT with C-rescale
 
@@ -291,7 +310,11 @@ gmx mdrun \
 
 Do not manually concatenate `gamd-reweight.dat` or `gamd-para.dat`. The restart
 loader reconciles those files with the saved GaMD step and prevents duplicate
-rows after continuation.
+rows after continuation. A checkpoint continuation needs a compatible
+GaMD snapshot even with `-noappend`. An exact saved step takes precedence
+over an older candidate. A legacy training snapshot saved before accounting
+for a sample must replay that very step. If only an incomplete earlier row
+survives, restore the intact text file rather than guessing its missing digits.
 
 For GPU-resident continuation, the engine can recover a stale half-step
 kinetic energy from checkpoint velocities. If the preceding step removed
@@ -372,6 +395,8 @@ The GaMD-specific filenames are fixed and are not renamed by `-deffnm`.
 - Corrected force trajectory output is unavailable, so `nstfout` must be zero.
 - GPU update supports isotropic and semiisotropic C-rescale for NPT.
 - Shell relaxation and flexible constraints are not supported with GaMD.
+- Set `free-energy = no`. Alchemical derivatives and foreign-state energies
+  do not include GaMD, so combining the two methods is rejected.
 - The resident kinetic-history implementation supports at most two
   temperature-coupling groups.
 
@@ -408,6 +433,15 @@ GPU command shown above to request the resident path.
 
 Ensure the final MD step is greater than `ntcmd + nteb`. The program emits a
 warning when the planned run ends before stage 5.
+
+### Moving between CPU and GPU runs
+
+The single-energy-group CPU SIMD kernels now sum cluster and self
+contributions in double precision before writing the final energy. This
+also affects ordinary MD in this build. Older mixed-precision CPU runs,
+especially with few nonbonded threads, may have trained on shifted energies.
+Compare the same checkpoint before transferring those parameters. If the
+shift materially changes the boost, retrain using the intended configuration.
 
 ### Restart saved-step mismatch
 

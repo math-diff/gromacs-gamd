@@ -129,7 +129,7 @@ public:
     GaMDRuntime& operator=(const GaMDRuntime&) = delete;
 
     //! Loads validated input and prepares one step; throws on invalid input or I/O.
-    const GaMDStepPlan& prepareStep(int64_t step, bool pressureCouplingThisStep);
+    const GaMDStepPlan& prepareStep(int64_t step, bool pressureCouplingThisStep, bool fromCheckpoint = false);
     //! Returns the result from current-step host accounting.
     const GaMDStepResult& stepResult() const { return stepResult_; }
     //! Returns the immutable parameters used by CPU, CUDA and deferred output.
@@ -161,7 +161,7 @@ private:
     //! Reads gamd.in with strict conversion; throws FileIOError or InvalidInputError.
     void loadParameters();
     //! Selects a valid matching restart snapshot before restoring state.
-    void loadRestartStateIfNeeded(int64_t step);
+    void loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint);
 
     //! Writes one eligible parameter row in the legacy units and order.
     void writeParameterLine(int64_t step, bool flushOutput);
@@ -195,7 +195,6 @@ private:
 
     //! The matching native checkpoint is in the previous file, not the latest stage export.
     bool    preservePreviousRestart_         = false;
-    bool    restartLoadAttempted_            = false;
     //! A matching adaptive snapshot already includes this step in its statistics.
     int64_t replayStep_                      = -1;
     bool    checkpointingThisStep_           = false;

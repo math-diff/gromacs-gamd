@@ -561,11 +561,95 @@ TEST_F(GaMDTest, FreshInputRejectsStageAndRunLengthOverflow)
     {
         std::ofstream input("gamd.in");
         input << "igamd 1\niE 1\niEP 1\nreweight_nst 50\nsigma0P 6\n"
-                 "ntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\nntave 1\n";
+                 "ntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\nntave 2\n";
     }
     gaMDModule_->prepareStep(0);
     GMX_EXPECT_DEATH_IF_SUPPORTED(
             gaMDModule_->warnIfRunTooShort(std::numeric_limits<int64_t>::max() - 1, 2), "64-bit");
+}
+
+TEST_F(GaMDTest, MissingTrainingAndSingleSampleWindowsCannotEnterProduction)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    for (int window : { 1, 2 })
+    {
+        std::ofstream input("gamd.in");
+        input << "igamd 1\niE 1\niEP 1\nreweight_nst 1\nsigma0P 6\n"
+              << "ntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\nntave " << window << "\n";
+        input.close();
+        if (window == 1)
+        {
+            GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(0), "ntave >= 2");
+        }
+    }
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(5), "skips training");
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(5, false, true), "No valid GaMD restart");
+    // 从头训练但能量恒定，也不能用零力常数悄悄进入生产。
+    for (int step = 1; step <= 4; ++step)
+    {
+        gaMDModule_->prepareStep(step);
+        gaMDModule_->finalizeCurrentStep(step, 8.0, 0.0);
+    }
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(5), "positive trained force constant");
+}
+
+TEST_F(GaMDTest, RejectsUnaccountedLegacyStatisticsBeforeProduction)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    {
+        std::ofstream input("gamd.in");
+        input << "igamd 1\niE 1\niEP 1\nreweight_nst 1\nsigma0P 6\n"
+              << "ntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\nntave 2\n";
+        std::ofstream backup("gamd-restart-prev.dat");
+        backup << "version 3\nsaved_step 4\nproduction_restart 0\n"
+               << "params 1 1 1 1 0 2 0 2 2 1 25.104 25.104\n"
+               << "windowP 1 4 0\nwindowD 0 0 0\n"
+               << "statP 10 0 5 5 0 3 10 1 0.1\n"
+               << "statD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+    }
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->prepareStep(5, false, true),
+                                  "legacy statistics step");
+    // 旧快照仍能从原步骤回放，产生新的完整训练状态。
+    gaMDModule_->prepareStep(4, false, true);
+    gaMDModule_->finalizeCurrentStep(4, 30.0, 0.0);
+    EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(5).bias.thresholdP, 30.0);
+}
+
+TEST_F(GaMDTest, NumericPrefixAtEndOfFileIsNotACompleteCheckpointRow)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    {
+        std::ofstream input("gamd.in");
+        input << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 1\nsigma0P 6\n";
+        std::ofstream record("gamd-reweight.dat");
+        record << "1 9 0 0 1 1 1 0 0\n1 10 0 0 1 1 1 0 1";
+    }
+    gaMDModule_->prepareStep(10, false, true);
+    gaMDModule_->finalizeCurrentStep(10, 8.0, 0.0);
+    EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 2);
+    const auto last = readLastNumericColumns("gamd-reweight.dat");
+    ASSERT_EQ(last.size(), 9U);
+    EXPECT_NEAR(last[7], 0.2 / 4.184, 1e-9);
+    EXPECT_DOUBLE_EQ(last[8], 0.0);
+}
+
+TEST_F(GaMDTest, ProductionRejectsSubFloorWeightsBeforeWritingRecords)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    gaMDModule_->prepareStep(50);
+    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->finalizeCurrentStep(50, -2.0, 0.0),
+                                  "0.01 safety floor");
+    EXPECT_FALSE(std::filesystem::exists("gamd-reweight.dat"));
 }
 
 TEST_F(GaMDTest, RestartRejectsInvalidStageCounters)
@@ -813,9 +897,8 @@ TEST_F(GaMDTest, Stage4PotentialStatisticsUseBoostedTotalPotential)
     EXPECT_EQ(columns[1], 4.0);
     EXPECT_EQ(columns[2], 4.0);
 
-    // Amber updates stage-4 total-potential statistics using the current boosted
-    // total potential. With the setup above, steps 3-4 each have a boost of 5.
-    EXPECT_REAL_EQ_TOL(columns[5], 5.0, absoluteTolerance(1e-12));
+    // 原始权重为 0。切点为 9.9，两个步的偏置均为 0.99 * (10 - 4.95)。
+    EXPECT_REAL_EQ_TOL(columns[5], 4.9995, absoluteTolerance(1e-12));
 }
 
 TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
@@ -878,9 +961,9 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     // Simulate an abrupt stop after text output advanced beyond the last
     // committed checkpoint, including a torn final record.
     gaMDModule_->prepareStep(5);
-    gaMDModule_->finalizeCurrentStep(5, 0.0, c_dihedralEnergy);
+    gaMDModule_->finalizeCurrentStep(5, 15.0, c_dihedralEnergy);
     gaMDModule_->prepareStep(6);
-    gaMDModule_->finalizeCurrentStep(6, 0.0, c_dihedralEnergy);
+    gaMDModule_->finalizeCurrentStep(6, 15.0, c_dihedralEnergy);
 
     // Simulate interruption after GaMD committed a newer restart but before
     // GROMACS replaced the older .cpt. The rotated previous restart must keep
@@ -899,7 +982,7 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     EXPECT_GT(countNumericRows("gamd-reweight.dat"), reweightRowsAfterCheckpoint);
 
     gaMDModule_ = std::make_unique<GaMDMDModule>();
-    const auto replayBias = gaMDModule_->prepareStep(4).bias;
+    const auto replayBias = gaMDModule_->prepareStep(4, false, true).bias;
     EXPECT_DOUBLE_EQ(replayBias.thresholdP, originalBias.thresholdP);
     EXPECT_DOUBLE_EQ(replayBias.kP, originalBias.kP);
     gaMDModule_->finalizeCurrentStep(4, 30.0, c_dihedralEnergy);
@@ -912,7 +995,7 @@ TEST_F(GaMDTest, CheckpointReplayDoesNotDuplicateTextOutputForSavedStep)
     EXPECT_EQ(countNumericRows("gamd-para.dat"), paraRowsAfterCheckpoint);
     EXPECT_EQ(countNumericRows("gamd-reweight.dat"), reweightRowsAfterCheckpoint);
 
-    gaMDModule_->finalizeCurrentStep(5, 0.0, c_dihedralEnergy);
+    gaMDModule_->finalizeCurrentStep(5, 15.0, c_dihedralEnergy);
 
     EXPECT_EQ(countNumericRows("gamd-para.dat"), paraRowsAfterCheckpoint + 1);
     EXPECT_EQ(countNumericRows("gamd-reweight.dat"), reweightRowsAfterCheckpoint + 1);
@@ -959,7 +1042,7 @@ TEST_F(GaMDTest, StageExportsPreserveTheLastNativeCheckpoint)
     gaMDModule_->writeRestartState(5);
     EXPECT_EQ(TextReader::readFileToString(previous), checkpoint);
     gaMDModule_ = std::make_unique<GaMDMDModule>();
-    EXPECT_EQ(gaMDModule_->prepareStep(1).bias.stage, GaMDStage::ConventionalStatistics);
+    EXPECT_EQ(gaMDModule_->prepareStep(1, false, true).bias.stage, GaMDStage::ConventionalStatistics);
     gaMDModule_->finalizeCurrentStep(1, 10.0, 0.0);
     gaMDModule_->prepareStep(2);
     gaMDModule_->finalizeCurrentStep(2, 20.0, 0.0);
@@ -1023,8 +1106,13 @@ TEST_F(GaMDTest, ResidentProductionEnergyStagesOnlyForHostConsumers)
     }
 
     gaMDModule_->setCheckpointingThisStep(false);
-    gaMDModule_->prepareStep(2);
-    EXPECT_TRUE(gaMDModule_->requiresHostEnergyThisStep(2));
+    // 先实际完成统计，再测试生产阶段的调度。
+    for (int step = 1; step <= 4; ++step)
+    {
+        gaMDModule_->prepareStep(step);
+        EXPECT_TRUE(gaMDModule_->requiresHostEnergyThisStep(step));
+        gaMDModule_->finalizeCurrentStep(step, 10.0 * step, 0.0);
+    }
 
     gaMDModule_->prepareStep(49);
     EXPECT_FALSE(gaMDModule_->requiresHostEnergyThisStep(49));
@@ -1048,22 +1136,7 @@ TEST_F(GaMDTest, BufferedProductionOutputDefersTextCadenceButNotCheckpointing)
     ScopedWorkingDirectory scopedWorkingDirectory(workDir);
 
     gmxUnsetenv("GMX_GAMD_FORCE_OVERRIDE_SCALEP");
-    {
-        std::ofstream output("gamd.in");
-        output << "igamd 1\n";
-        output << "iE 1\n";
-        output << "iEP 1\n";
-        output << "ntcmdprep 0\n";
-        output << "ntcmd 2\n";
-        output << "ntebprep 0\n";
-        output << "nteb 2\n";
-        output << "ntave 2\n";
-        output << "para_nst 50\n";
-        output << "reweight_nst 50\n";
-        output << "sigma0P 6.0\n";
-    }
-
-    gaMDModule_->setCheckpointingThisStep(false);
+    writeGaMDProductionInput(c_validGaMDRestart);
     gaMDModule_->setBufferedProductionOutputEnabled(true);
     gaMDModule_->prepareStep(50);
     EXPECT_TRUE(gaMDModule_->bufferedProductionOutputEnabled());
@@ -1122,6 +1195,21 @@ TEST_F(GaMDTest, GaMDRejectsIntegratorsOtherThanMd)
         choices.useGpuUpdate = false;
         EXPECT_THROW_GMX(selectExecutionMode(inputrec, choices), InconsistentInputError);
     }
+}
+
+TEST_F(GaMDTest, OnlyGaMDRejectsFreeEnergyPerturbation)
+{
+    t_inputrec inputrec;
+    setSupportedGaMDInput(&inputrec);
+    inputrec.efep = FreeEnergyPerturbationType::Yes;
+    GaMDRuntimeChoices choices;
+    for (bool gpuUpdate : { false, true })
+    {
+        choices.useGpuUpdate = gpuUpdate;
+        EXPECT_THROW_GMX(selectExecutionMode(inputrec, choices), InconsistentInputError);
+    }
+    inputrec.bDoGaMD = false;
+    EXPECT_EQ(GaMDExecutionMode::Disabled, selectExecutionMode(inputrec, choices));
 }
 
 TEST_F(GaMDTest, GaMDRejectsRerun)
@@ -1308,10 +1396,10 @@ TEST_F(GaMDTest, IrestProductionCheckpointCanContinueWithoutDuplicateRows)
     const auto production = gaMDModule_->prepareStep(0).bias;
     EXPECT_DOUBLE_EQ(production.thresholdP, trained.thresholdP);
     EXPECT_DOUBLE_EQ(production.kP, trained.kP);
-    gaMDModule_->finalizeCurrentStep(0, 0.0, 0.0);
+    gaMDModule_->finalizeCurrentStep(0, 15.0, 0.0);
     gaMDModule_->setCheckpointingThisStep(true);
     gaMDModule_->prepareStep(1);
-    gaMDModule_->finalizeCurrentStep(1, 0.0, 0.0);
+    gaMDModule_->finalizeCurrentStep(1, 15.0, 0.0);
     gaMDModule_->writeRestartState(1);
     gaMDModule_->setCheckpointingThisStep(false);
 
@@ -1326,8 +1414,8 @@ TEST_F(GaMDTest, IrestProductionCheckpointCanContinueWithoutDuplicateRows)
         std::ofstream truncated("gamd-reweight.dat");
         truncated << "# reweight\n1 1 partial\n";
     }
-    gaMDModule_->prepareStep(1);
-    gaMDModule_->finalizeCurrentStep(1, 0.0, 0.0);
+    gaMDModule_->prepareStep(1, false, true);
+    gaMDModule_->finalizeCurrentStep(1, 15.0, 0.0);
 
     EXPECT_EQ(countNumericRows("gamd-para.dat"), paraRowsAtCheckpoint);
     EXPECT_EQ(countNumericRows("gamd-reweight.dat"), reweightRowsAtCheckpoint);
@@ -1395,7 +1483,7 @@ TEST_F(GaMDTest, RestartReconciliationPreservesOriginalAfterWriteFailure)
                 std::signal(SIGXFSZ, SIG_IGN);
                 GMX_RELEASE_ASSERT(setrlimit(RLIMIT_FSIZE, &fileSizeLimit) == 0,
                                    "Could not configure the test file-size limit");
-                gaMDModule_->prepareStep(65);
+                gaMDModule_->prepareStep(65, false, true);
             },
             "Failed to flush and synchronize GaMD file");
     EXPECT_EQ(TextReader::readFileToString(reweightPath), originalOutput);
@@ -1494,7 +1582,7 @@ TEST_F(GaMDTest, RestartSelectsOnlyAValidatedMatchingSnapshot)
         std::ofstream previous("gamd-restart-prev.dat");
         previous << c_validGaMDRestart;
     }
-    const GaMDStepPlan& recovered = gaMDModule_->prepareStep(10);
+    const GaMDStepPlan& recovered = gaMDModule_->prepareStep(10, false, true);
     EXPECT_EQ(recovered.bias.stage, GaMDStage::Production);
     EXPECT_DOUBLE_EQ(recovered.bias.thresholdP, 10.0);
 
@@ -1505,7 +1593,7 @@ TEST_F(GaMDTest, RestartSelectsOnlyAValidatedMatchingSnapshot)
         std::ofstream previous("gamd-restart-prev.dat");
         previous << "corrupted backup\n";
     }
-    EXPECT_EQ(gaMDModule_->prepareStep(10).bias.stage, GaMDStage::Production);
+    EXPECT_EQ(gaMDModule_->prepareStep(10, false, true).bias.stage, GaMDStage::Production);
 }
 
 TEST_F(GaMDTest, RestartRetains64BitCounters)

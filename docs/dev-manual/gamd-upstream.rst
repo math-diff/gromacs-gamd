@@ -144,7 +144,11 @@ allocation and host scheduling. The MD loop checks its existing
 ``deferredPressureBoxes`` count before selecting host staging or graph replay;
 a full batch is drained through ``takeHistory`` before appending another sample.
 The host list advances on graph replay too, so this needs no additional counter
-or per-step device readback.
+or per-step device readback. The device counter shares a status record with
+the one-based index of the first unsafe production sample. A trajectory-only
+step checks that status without draining the energy history. On failure the
+whole pending batch is discarded. The first invalid slot takes precedence
+over any later failure on the returning host step.
 
 The MD loop uses ``useGpuResidentGaMD`` for the selected execution mode and
 ``deferGaMDHostWork`` for steps that can postpone host statistics and readback.
@@ -182,7 +186,9 @@ captures the kinetic state and energy history. Statistics stages use
 version 4, with post-step statistics and the four pre-update parameters in
 ``replay_bias``. Only a matching same-step continuation replays this bias
 and skips the already committed statistics update. A new production segment
-uses the trained state. Other stages still write version 3.
+uses the trained state. Other stages still write version 3. Use the native
+checkpoint flag, not the absolute step, to decide when to reconcile files.
+A numeric prefix without a terminating newline is not a complete record.
 Once a stage export moves the latest checkpoint to the previous slot,
 further exports replace only the current file. Loading the previous slot
 keeps it protected until the next native checkpoint supersedes it.
@@ -216,8 +222,8 @@ shadow switches through its constructor. GPU-shadow combinations that a
 CPU-update run cannot support are rejected when the executor is created.
 The current-step correction entry performs energy accounting, derives the two
 force weights once from the host result, then calls the separate CPU or GPU
-sequence in ``gamdexecution.cpp``. The live GPU correction normally reads device
-weights. With CPU force work, a dispersion correction, an Ewald net-charge
+sequence in ``gamdexecution.cpp``. Deferred GPU steps use device weights. Host-staged steps
+reuse the validated host weights except for explicit device comparisons. With CPU force work, a dispersion correction, an Ewald net-charge
 correction or a host PME solve,
 the host supplies complete weights to the same CUDA kernel and scales the
 virial. These steps do not record deferred samples. On device-only steps
@@ -228,7 +234,9 @@ override, a snapshot or a shadow requires it. Normal bonded forces and
 dihedral energy reporting remain active.
 ``sim_util.cpp`` retains the call at the original force-processing boundary.
 The CPU dihedral helper in ``gamddihedralforces.cpp`` reuses the native bonded
-kernels and overwrites its output buffers completely. The module owns the
+kernels and overwrites its output buffers completely. It requests
+``ForcesAndVirialAndEnergy`` to accumulate periodic shift forces for the
+CPU correction and GPU shadow, without adding the energy a second time. The module owns the
 buffers of the CPU correction and the shadow owns its own, so no scratch state
 is thread-local.
 
@@ -288,13 +296,10 @@ A generic upstream interface must be designed with those subsystems' owners.
 Decisions to discuss before proposing the full feature
 ------------------------------------------------------
 
-1. **Scientific definition and admissible parameters.** Agree whether the
-   dihedral component includes CMAP and how the 0.01 force floor is handled.
-   The floor can break exact energy-gradient consistency; the current refactor
-   explicitly preserves and documents it. Decide between rejecting such
-   parameters, changing the potential consistently, or a reviewed alternative.
-   Independent reference cases and restart definition/versioning are required
-   for any scientific change. See :doc:`../reference-manual/special/gamd`.
+1. **Scientific definition and admissible parameters.** Review the selected
+   dihedral partition, the tangent extension in training and the strict stop
+   below 0.01 in production. Document the impact of older clipped samples
+   on restarts and reweighting. See :doc:`../reference-manual/special/gamd`.
 2. **Native input and compatibility.** Prefer ``IMdpOptionProvider`` and the
    existing options/KVT machinery over further additions to ``t_inputrec``.
    Agree option names, units, component-threshold choices, and whether a legacy
