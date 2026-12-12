@@ -203,6 +203,32 @@ TEST(SimdEnergyAccumulatorTest, PreservesSmallContributionsBetweenLargeOppositeT
     EXPECT_EQ(vdw[0], -1.0_real);
 }
 
+TEST(SimdEnergyAccumulatorTest, GroupTotalsRetainSmallContributionsAndReset)
+{
+    EnergyGroupsPerCluster   groups(2, 4);
+    const std::array<int, 4> membership = { 0, 1, 0, 1 };
+    groups.setEnergyGroups(membership);
+    EnergyAccumulator<true, true> accumulator(2, 4, 4);
+    accumulator.clearEnergiesAndSetEnergyGroupsForJClusters(groups);
+    accumulator.initICluster<4>(0);
+
+    // 两组分别抵消大项，检查小量没有在桶内丢失，也没有跨组串入其他分量。
+    for (real energy : { 16777216.0_real, 1.0_real, -16777216.0_real })
+    {
+        accumulator.addCoulombEnergy(1, energy);
+        accumulator.addVdwEnergy(0, -energy);
+    }
+    std::array<real, 4> coulomb, vdw;
+    accumulator.getEnergies(coulomb, vdw);
+    EXPECT_EQ(coulomb, (std::array<real, 4>{ 0, 0, 0, 1 }));
+    EXPECT_EQ(vdw, (std::array<real, 4>{ -1, 0, 0, 0 }));
+
+    accumulator.clearEnergiesAndSetEnergyGroupsForJClusters(groups);
+    accumulator.getEnergies(coulomb, vdw);
+    EXPECT_EQ(coulomb, (std::array<real, 4>{}));
+    EXPECT_EQ(vdw, (std::array<real, 4>{}));
+}
+
 #    if GMX_HAVE_NBNXM_SIMD_4XM
 
 TEST(SimdEnergyAccumulatorTest, SingleEnergyGroupSimd4xM)

@@ -3000,45 +3000,6 @@ rbdihs(int             nbonds,
 
 //! \endcond
 
-/*! \brief Mysterious undocumented function */
-int cmap_setup_grid_index(int ip, int grid_spacing, int* ipm1, int* ipp1, int* ipp2)
-{
-    int im1, ip1, ip2;
-
-    if (ip < 0)
-    {
-        ip = ip + grid_spacing - 1;
-    }
-    else if (ip > grid_spacing)
-    {
-        ip = ip - grid_spacing - 1;
-    }
-
-    im1 = ip - 1;
-    ip1 = ip + 1;
-    ip2 = ip + 2;
-
-    if (ip == 0)
-    {
-        im1 = grid_spacing - 1;
-    }
-    else if (ip == grid_spacing - 2)
-    {
-        ip2 = 0;
-    }
-    else if (ip == grid_spacing - 1)
-    {
-        ip1 = 0;
-        ip2 = 1;
-    }
-
-    *ipm1 = im1;
-    *ipp1 = ip1;
-    *ipp2 = ip2;
-
-    return ip;
-}
-
 using CmapForceStructure = std::array<real, 4>;
 
 gmx::RVec processCmapForceComponent(const gmx::RVec a,
@@ -3143,8 +3104,6 @@ real cmap_dihs(int                 nbonds,
                int gmx_unused*          global_atom_index)
 {
     int t11, t21, t31, t12, t22, t32;
-    int ip1m1, ip1p1, ip1p2;
-    int ip2m1, ip2p1, ip2p2;
     int l1, l2, l3;
 
     real ty[4], ty1[4], ty2[4], ty12[4], tx[16];
@@ -3307,17 +3266,16 @@ real cmap_dihs(int                 nbonds,
         /* Number of grid points */
         real dx = 2 * M_PI / cmap_grid->grid_spacing;
 
-        /* Where on the grid are we */
-        int iphi1 = static_cast<int>(xphi1 / dx);
-        int iphi2 = static_cast<int>(xphi2 / dx);
-
-        iphi1 = cmap_setup_grid_index(iphi1, cmap_grid->grid_spacing, &ip1m1, &ip1p1, &ip1p2);
-        iphi2 = cmap_setup_grid_index(iphi2, cmap_grid->grid_spacing, &ip2m1, &ip2p1, &ip2p2);
-
-        const int pos1 = iphi1 * cmap_grid->grid_spacing + iphi2;
-        const int pos2 = ip1p1 * cmap_grid->grid_spacing + iphi2;
-        const int pos3 = ip1p1 * cmap_grid->grid_spacing + ip2p1;
-        const int pos4 = iphi1 * cmap_grid->grid_spacing + ip2p1;
+        // 接近 2π 时除法可能舍入成格数本身。保留末格内的插值位置，只有相邻格回到零。
+        const int gridSize = cmap_grid->grid_spacing;
+        const int iphi1    = std::clamp(static_cast<int>(xphi1 / dx), 0, gridSize - 1);
+        const int iphi2    = std::clamp(static_cast<int>(xphi2 / dx), 0, gridSize - 1);
+        const int nextPhi1 = (iphi1 + 1) % gridSize;
+        const int nextPhi2 = (iphi2 + 1) % gridSize;
+        const int pos1     = iphi1 * gridSize + iphi2;
+        const int pos2     = nextPhi1 * gridSize + iphi2;
+        const int pos3     = nextPhi1 * gridSize + nextPhi2;
+        const int pos4     = iphi1 * gridSize + nextPhi2;
 
         ty[0] = cmapd[pos1 * 4];
         ty[1] = cmapd[pos2 * 4];

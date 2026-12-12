@@ -117,14 +117,12 @@ EnergyAccumulator<true, true>::EnergyAccumulator(const int numEnergyGroups,
 #if GMX_SIMD
     jMask_((1 << jShift_) - 1),
 #endif
-    jStride_((jClusterSize >> 1) * jClusterSize),
+    jStride_(jClusterSize),
     iStride_(numEnergyGroups * (1 << numGroups2Log_) * jStride_),
-    energyGroups_(nullptr),
-    jClusterSize_(jClusterSize)
+    energyGroups_(nullptr)
 {
-    const int numBinsUsed =
-            square(numEnergyGroups) * (1 << numGroups2Log_) * (jClusterSize / 2) * jClusterSize;
-
+    // 同一对组只需容纳一个 j 簇，不再为每对原子重复分配整个簇。
+    const int numBinsUsed = numGroups_ * iStride_;
     coulombEnergyGroupPairBins_.resize(numBinsUsed);
     vdwEnergyGroupPairBins_.resize(numBinsUsed);
 
@@ -141,58 +139,35 @@ void EnergyAccumulator<true, true>::clearEnergiesAndSetEnergyGroupsForJClusters(
     energyGroups_ = energyGroupsPerCluster.energyGroups_.data();
 }
 
-template<int jClusterSize>
 void EnergyAccumulator<true, true>::getEnergies(ArrayRef<real> coulombEnergies, ArrayRef<real> vdwEnergies) const
 {
-    // Clear the output buffers
-    std::fill(vdwEnergies.begin(), vdwEnergies.end(), 0.0_real);
-    std::fill(coulombEnergies.begin(), coulombEnergies.end(), 0.0_real);
+    GMX_ASSERT(coulombEnergies.ssize() == numGroups_ * numGroups_,
+               "Buffer should have size #energy-groups^2");
+    GMX_ASSERT(vdwEnergies.ssize() == coulombEnergies.ssize(),
+               "Energy buffers should have equal size");
 
-    constexpr int c_halfJClusterSize = jClusterSize / 2;
-    /* Energies are stored in SIMD registers with size 2^numGroups_2log */
-    const int numGroupsStorage = (1 << numGroups2Log_);
-
-    const real* gmx_restrict vVdwSimd     = vdwEnergyGroupPairBins_.data();
-    const real* gmx_restrict vCoulombSimd = coulombEnergyGroupPairBins_.data();
-    real* gmx_restrict       vVdw         = vdwEnergies.data();
-    real* gmx_restrict       vCoulomb     = coulombEnergies.data();
-
-    /* The size of the SIMD energy group buffer array is:
-     * numGroups_ * numGroups_ * numGroupsStorage * halfJClusterSize * simdWidth
-     */
-    for (int i = 0; i < numGroups_; i++)
+    // 桶的低位和高位分别标识相邻两个 j 原子的组。把目标组在这两个位置的贡献都收齐。
+    const int storage = 1 << numGroups2Log_;
+    for (int row = 0; row < numGroups_; ++row)
     {
-        for (int j1 = 0; j1 < numGroups_; j1++)
+        for (int group = 0; group < numGroups_; ++group)
         {
-            for (int j0 = 0; j0 < numGroups_; j0++)
+            double coulomb = 0;
+            double vdw     = 0;
+            for (int partner = 0; partner < numGroups_; ++partner)
             {
-                int c = ((i * numGroups_ + j1) * numGroupsStorage + j0) * c_halfJClusterSize * jClusterSize;
-                for (int s = 0; s < c_halfJClusterSize; s++)
+                const int first  = row * iStride_ + (partner * storage + group) * jStride_;
+                const int second = row * iStride_ + (group * storage + partner) * jStride_ + 1;
+                for (int lane = 0; lane < jStride_; lane += 2)
                 {
-                    vVdw[i * numGroups_ + j0] += vVdwSimd[c + 0];
-                    vVdw[i * numGroups_ + j1] += vVdwSimd[c + 1];
-                    vCoulomb[i * numGroups_ + j0] += vCoulombSimd[c + 0];
-                    vCoulomb[i * numGroups_ + j1] += vCoulombSimd[c + 1];
-                    c += jClusterSize + 2;
+                    coulomb += coulombEnergyGroupPairBins_[first + lane]
+                               + coulombEnergyGroupPairBins_[second + lane];
+                    vdw += vdwEnergyGroupPairBins_[first + lane] + vdwEnergyGroupPairBins_[second + lane];
                 }
             }
+            coulombEnergies[row * numGroups_ + group] = static_cast<real>(coulomb);
+            vdwEnergies[row * numGroups_ + group]     = static_cast<real>(vdw);
         }
-    }
-}
-
-void EnergyAccumulator<true, true>::getEnergies(ArrayRef<real> coulombEnergies, ArrayRef<real> vdwEnergies) const
-{
-    GMX_ASSERT(gmx::ssize(coulombEnergies) == numGroups_ * numGroups_,
-               "Buffer size should be #energy-groups^2");
-    GMX_ASSERT(gmx::ssize(vdwEnergies) == numGroups_ * numGroups_,
-               "Buffer size should be #energy-groups^2");
-
-    switch (jClusterSize_)
-    {
-        case 2: getEnergies<2>(coulombEnergies, vdwEnergies); break;
-        case 4: getEnergies<4>(coulombEnergies, vdwEnergies); break;
-        case 8: getEnergies<8>(coulombEnergies, vdwEnergies); break;
-        default: GMX_ASSERT(false, "j-cluster size not implemented");
     }
 }
 

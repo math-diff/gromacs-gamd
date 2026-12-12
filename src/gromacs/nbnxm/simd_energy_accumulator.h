@@ -82,39 +82,44 @@ class EnergyGroupsPerCluster;
 //! Adds energies to temporary energy group pair buffers for the 4xM kernel layout
 template<std::size_t offsetJJSize>
 inline void accumulateGroupPairEnergies4xM(SimdReal energies,
-                                           real*    groupPairEnergyBuffersPtr,
+                                           double*  groupPairEnergyBuffersPtr,
                                            const std::array<int, offsetJJSize>& offsetJJ)
 {
     static_assert(offsetJJSize == GMX_SIMD_REAL_WIDTH / 2);
 
-    /* We need to balance the number of store operations with
-     * the rapidly increasing number of combinations of energy groups.
-     * We add to a temporary buffer for 1 i-group vs 2 j-groups.
-     */
-    for (int jj = 0; jj < GMX_SIMD_REAL_WIDTH / 2; jj++)
+    // 每对相邻原子只用自己的两个分量。先提升精度再累加，不把整个向量重复写进每个桶。
+    AlignedArray<real, GMX_SIMD_REAL_WIDTH> lanes;
+    store(lanes.data(), energies);
+    for (int pair = 0; pair < GMX_SIMD_REAL_WIDTH / 2; ++pair)
     {
-        SimdReal groupPairEnergyBuffers =
-                load<SimdReal>(groupPairEnergyBuffersPtr + offsetJJ[jj] + jj * GMX_SIMD_REAL_WIDTH);
-
-        store(groupPairEnergyBuffersPtr + offsetJJ[jj] + jj * GMX_SIMD_REAL_WIDTH,
-              groupPairEnergyBuffers + energies);
+        const int lane = 2 * pair;
+        double*   bin  = groupPairEnergyBuffersPtr + offsetJJ[pair] + lane;
+        bin[0] += lanes[lane];
+        bin[1] += lanes[lane + 1];
     }
 }
 
 //! Adds energies to temporary energy group pair buffers for the 2xMM kernel layout
 template<std::size_t offsetJJSize>
 inline void accumulateGroupPairEnergies2xMM(SimdReal energies,
-                                            real*    groupPairEnergyBuffersPtr0,
-                                            real*    groupPairEnergyBuffersPtr1,
+                                            double*  groupPairEnergyBuffersPtr0,
+                                            double*  groupPairEnergyBuffersPtr1,
                                             const std::array<int, offsetJJSize>& offsetJJ)
 {
     static_assert(offsetJJSize == GMX_SIMD_REAL_WIDTH / 4);
 
-    for (int jj = 0; jj < GMX_SIMD_REAL_WIDTH / 4; jj++)
+    // 向量的前后两半对应两个不同的 i 原子，各自写入所属能量组。
+    AlignedArray<real, GMX_SIMD_REAL_WIDTH> lanes;
+    store(lanes.data(), energies);
+    constexpr int halfWidth = GMX_SIMD_REAL_WIDTH / 2;
+    for (int pair = 0; pair < halfWidth / 2; ++pair)
     {
-        incrDualHsimd(groupPairEnergyBuffersPtr0 + offsetJJ[jj] + jj * GMX_SIMD_REAL_WIDTH / 2,
-                      groupPairEnergyBuffersPtr1 + offsetJJ[jj] + jj * GMX_SIMD_REAL_WIDTH / 2,
-                      energies);
+        const int lane   = 2 * pair;
+        const int offset = offsetJJ[pair] + lane;
+        groupPairEnergyBuffersPtr0[offset] += lanes[lane];
+        groupPairEnergyBuffersPtr0[offset + 1] += lanes[lane + 1];
+        groupPairEnergyBuffersPtr1[offset] += lanes[halfWidth + lane];
+        groupPairEnergyBuffersPtr1[offset + 1] += lanes[halfWidth + lane + 1];
     }
 }
 
@@ -390,11 +395,7 @@ public:
     //! Nothing do to here, reduction happens after the kernel call
     inline void reduceIEnergies(const bool gmx_unused calculateCoulomb) {}
 
-    /*! \brief Reduce the group-pair energy buffers produced by a SIMD kernels
-     * and return the results in the output buffers.
-     *
-     * The SIMD kernels produce a large number of energy buffer in SIMD registers
-     * to avoid scattered reads and writes.
+    /*! \brief Reduce the group-pair bins in double precision before writing real energies.
      *
      * \param coulombEnergies  Buffer of Coulomb energies to accumulate to
      * \param vdwEnergies      Buffer of VdW energies to accumulate to
@@ -402,10 +403,6 @@ public:
     void getEnergies(ArrayRef<real> coulombEnergies, ArrayRef<real> vdwEnergies) const;
 
 private:
-    //! As getEnergies above, but templated on jClusterSize
-    template<int jClusterSize>
-    void getEnergies(ArrayRef<real> coulombEnergies, ArrayRef<real> vdwEnergies) const;
-
     //! The number of energy groups
     const int numGroups_;
     //! The base 2 log of number of energy groups, rounded up
@@ -429,19 +426,16 @@ private:
     const int* energyGroups_;
 
     //! The complete list of Coulomb energy bins for all energy group pair combinations
-    AlignedVector<real> coulombEnergyGroupPairBins_;
+    AlignedVector<double> coulombEnergyGroupPairBins_;
     //! The complete list of VdW energy bins for all energy group pair combinations
-    AlignedVector<real> vdwEnergyGroupPairBins_;
+    AlignedVector<double> vdwEnergyGroupPairBins_;
 
     //! Energy groups for the i-cluster, packed into an int
     int energyGroupsICluster_;
     //! Pointers to the Coulomb energy bins for the atoms in the current i-cluster
-    std::vector<real*> coulombBinIAtomPtrs_;
+    std::vector<double*> coulombBinIAtomPtrs_;
     //! Pointers to the VdW energy bins for the atoms in the current i-cluster
-    std::vector<real*> vdwBinIAtomPtrs_;
-
-    //! The size of the j-clusters, only needed for the reduction at the end
-    const int jClusterSize_;
+    std::vector<double*> vdwBinIAtomPtrs_;
 };
 
 //! Holds energy group indices for use in EnergyAccumulator<true, true>

@@ -659,6 +659,36 @@ protected:
     }
 };
 
+TEST(CmapTest, InterpolatesAcrossBothPeriodicSeams)
+{
+    // 36 个格子中相邻格点的值不同，读到下一行就能被发现。
+    constexpr int gridSize = 36;
+    gmx_cmap_t    grid;
+    grid.grid_spacing = gridSize;
+    grid.cmapdata.resize(1);
+    auto& data = grid.cmapdata.front().cmap;
+    data.resize(4 * gridSize * gridSize);
+    for (int row = 0; row < gridSize; ++row)
+    {
+        for (int column = 0; column < gridSize; ++column)
+        {
+            data[4 * (row * gridSize + column)] = (row % 2) + (column % 2);
+        }
+    }
+
+    // 直角落在奇数格点，180 度落在周期接缝。反序排列让两个轴分别经过接缝。
+    const rvec positions[5] = { { 0, 0, 1 }, { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 1, 2, 0 } };
+    const t_iatom   orders[2][6] = { { 0, 0, 1, 2, 3, 4 }, { 0, 4, 3, 2, 1, 0 } };
+    const t_iparams parameters   = {};
+    for (const auto& order : orders)
+    {
+        rvec4      forces[5] = {};
+        const real energy    = cmap_dihs(
+                6, order, &parameters, &grid, positions, forces, nullptr, nullptr, 0, nullptr, {}, nullptr, nullptr, nullptr, nullptr);
+        EXPECT_NEAR(energy, 1.0, 1e-5);
+    }
+}
+
 TEST_P(ListedForcesTest, Ifunc)
 {
     testIfunc();
