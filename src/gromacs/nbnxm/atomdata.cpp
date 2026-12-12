@@ -140,6 +140,12 @@ nbnxn_atomdata_output_t::nbnxn_atomdata_output_t(NbnxmKernelType kernelType,
                     numEnergyGroups, c_iClusterSize, c_jClusterSize);
         }
     }
+    else if (numEnergyGroups > 1)
+    {
+        // 单组用局部变量；只有多组标量内核需要预留每个组对的位置。
+        plainCVdwEnergies.resize(Vvdw.size());
+        plainCCoulombEnergies.resize(Vc.size());
+    }
 }
 
 nbnxn_atomdata_output_t::nbnxn_atomdata_output_t(nbnxn_atomdata_output_t&&) noexcept = default;

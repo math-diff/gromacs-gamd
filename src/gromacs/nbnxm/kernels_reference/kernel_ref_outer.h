@@ -104,8 +104,16 @@ void
     real* fshift = out->fshift.data();
 #endif
 #ifdef CALC_ENERGIES
-    real* Vvdw = out->Vvdw.data();
-    real* Vc   = out->Vc.data();
+    // 自能和原子对能量会大量抵消，整张邻居表求和后才转回输出精度。
+#    ifdef ENERGY_GROUPS
+    auto& Vvdw = out->plainCVdwEnergies;
+    auto& Vc   = out->plainCCoulombEnergies;
+    std::fill(Vvdw.begin(), Vvdw.end(), 0.0);
+    std::fill(Vc.begin(), Vc.end(), 0.0);
+#    else
+    double Vvdw[1] = {};
+    double Vc[1]   = {};
+#    endif
 #endif
 
     real xi[UNROLLI * XI_STRIDE];
@@ -204,8 +212,8 @@ void
 #    endif
 
 #    ifndef ENERGY_GROUPS
-        real Vvdw_ci = 0;
-        real Vc_ci   = 0;
+        double Vvdw_ci = 0;
+        double Vc_ci   = 0;
 #    else
         int egp_sh_i[UNROLLI];
         for (int i = 0; i < UNROLLI; i++)
@@ -349,6 +357,15 @@ void
 #    endif
 #endif
     }
+
+#ifdef CALC_ENERGIES
+    // 保留调用方已有的能量；这里只写回当前线程负责的邻居表。
+    for (std::size_t groupPair = 0; groupPair < out->Vc.size(); ++groupPair)
+    {
+        out->Vvdw[groupPair] += static_cast<real>(Vvdw[groupPair]);
+        out->Vc[groupPair] += static_cast<real>(Vc[groupPair]);
+    }
+#endif
 
 #ifdef COUNT_PAIRS
     printf("atom pairs %d\n", npair);

@@ -131,6 +131,11 @@ struct nbnxn_atomdata_output_t
     //! Temporary Coulomb group energy storage
     HostVector<real> Vc;
 
+    //! 分线程对齐双精度组对缓冲，避免小数组挤在同一条缓存行上反复写入。
+    AlignedVector<double> plainCVdwEnergies;
+    //! 与范德华能量使用相同的组对顺序。
+    AlignedVector<double> plainCCoulombEnergies;
+
     //! Accumulator for energy output with a single energy group
     std::unique_ptr<EnergyAccumulator<false, true>> accumulatorSingleEnergies;
     //! Accumulator for energy output with multiple energy groups

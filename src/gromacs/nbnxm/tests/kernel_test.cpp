@@ -445,6 +445,53 @@ std::string makeRefDataFileName()
 
 } // namespace
 
+TEST(PlainCEnergyTest, EmptyExtraGroupsDoNotChangeTheEnergy)
+{
+    // 把所有原子放进第一个组。额外两个空组只改变记账方式，不改变任何原子对。
+    TestSystem system(LJCombinationRule::LorentzBerthelot);
+    for (auto& atomInfo : system.atomInfo)
+    {
+        atomInfo &= ~sc_atomInfo_EnergyGroupIdMask;
+    }
+    KernelOptions options;
+    options.coulombType                    = CoulombKernelType::Table;
+    options.kernelSetup.ewaldExclusionType = EwaldExclusionType::Table;
+    const auto        constants            = setupInteractionConst(options);
+    std::vector<RVec> shifts(c_numShiftVectors);
+    calc_shifts(system.box, shifts);
+    StepWorkload work;
+    work.computeForces = true;
+    work.computeEnergy = true;
+
+    for (const auto kernel : { NbnxmKernelType::Cpu1x1_PlainC, NbnxmKernelType::Cpu4x4_PlainC })
+    {
+        options.kernelSetup.kernelType = kernel;
+        real singleCoulomb             = 0;
+        real singleVdw                 = 0;
+        for (const auto handling : { EnergyHandling::Energies, EnergyHandling::ThreeEnergyGroups })
+        {
+            options.energyHandling      = handling;
+            auto              nonbonded = setupNbnxmForBenchInstance(options, system);
+            const int         pairCount = square(sc_numEnergyGroups[handling]);
+            std::vector<real> vdw(pairCount);
+            std::vector<real> coulomb(pairCount);
+            nonbonded->dispatchNonbondedKernel(
+                    InteractionLocality::Local, constants, work, enbvClearFYes, shifts, vdw, coulomb, nullptr);
+            if (handling == EnergyHandling::Energies)
+            {
+                singleCoulomb = coulomb[0];
+                singleVdw     = vdw[0];
+            }
+            else
+            {
+                // 逐对累加若过早舍入，就会和单组先按簇求和的结果分离。
+                EXPECT_FLOAT_EQ(coulomb[0], singleCoulomb);
+                EXPECT_FLOAT_EQ(vdw[0], singleVdw);
+            }
+        }
+    }
+}
+
 //! Test case that checks that the NBNxM kernel produces correct output.
 TEST_P(NbnxmKernelTest, WorksWith)
 {
