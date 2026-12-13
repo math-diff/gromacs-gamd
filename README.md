@@ -1,5 +1,7 @@
 # GROMACS 2025.4 with GPU-accelerated GaMD v2.2
 
+**English** | [简体中文](README.zh-CN.md)
+
 This modified distribution of GROMACS 2025.4 adds Gaussian accelerated
 molecular dynamics (GaMD). It supports total-potential, dihedral and dual
 boosts with CPU or CUDA execution.
