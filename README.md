@@ -1,60 +1,28 @@
 # GROMACS 2025.4 with GPU-accelerated GaMD v2.2
 
-This repository is an **unofficial, modified distribution of GROMACS 2025.4**
-that adds Gaussian accelerated molecular dynamics (GaMD), including a
-high-performance CUDA path.
+This modified distribution of GROMACS 2025.4 adds Gaussian accelerated
+molecular dynamics (GaMD). It supports total-potential, dihedral and dual
+boosts with CPU or CUDA execution.
 
-It is not an official GROMACS release and is not maintained or endorsed by the
-GROMACS development team. Report problems with this fork in this repository,
-not in the upstream GROMACS issue tracker.
+[Installation](#installation) · [Quick start](#quick-start) · [Restart](#restart-and-continuation) · [Reweighting](#select-frames-for-fixed-bias-reweighting) · [Troubleshooting](#troubleshooting)
 
-## Upgrading from v2.1
+This is an **unofficial GROMACS distribution**. Please report issues with
+this fork to [math-diff/gromacs-gamd](https://github.com/math-diff/gromacs-gamd/issues).
 
-Rebuild GROMACS from the `v2.2` tag before continuing a simulation. This release
-fixes GPU trajectory synchronization, periodic virial and CMAP calculations,
-and CPU nonbonded energy accumulation. The stage 4 training convention is
-unchanged.
+## Execution modes
 
-- **Restarting a run:** Keep the checkpoint and both GaMD restart files
-  together. The loader now checks the training window and bias parameters
-  before it updates the output files. Older builds cannot read the new
-  version 4 training snapshots. See [Restart and continuation](#restart-and-continuation).
-- **Checking an older trajectory:** If you used CUDA Graphs, verify that
-  frames written between host updates match their reported steps before
-  reweighting. For fixed-bias analysis, use only
-  [stage 5 frames matched by MD step](#select-frames-for-fixed-bias-reweighting).
-- **Handling low force weights:** If an older run clipped a weight during
-  training, retrain with v2.2. Production now stops when an active boost's
-  raw force weight falls below 0.01. Do not reuse clipped production samples.
+- **CPU reference** (`-update cpu`): applies the GaMD correction on the CPU.
+- **GPU resident** (`-update gpu`): applies the correction on the GPU and
+  uses buffered energy output and CUDA Graphs when the workload permits.
 
-## Upgrading from v1.1
+Both modes support checkpoint continuation. For the bias equations and
+parameter definitions, see the [GaMD reference manual](docs/reference-manual/special/gamd.rst).
+The [developer guide](docs/dev-manual/gamd-upstream.rst) describes force
+correction, GPU scheduling and checkpoint handling.
 
-- GaMD is enabled only by `gamd = yes` in the MDP file. The `GMX_USE_GAMD`
-  environment variable is no longer read, so a TPR prepared without
-  `gamd = yes` runs as plain MD. Regenerate such TPR files with this build's
-  `gmx grompp`.
-- Every GaMD run, including `-update cpu`, requires `integrator = md` and
-  `nstcalcenergy = 1`. Other integrators, other `nstcalcenergy` values, and
-  `mdrun -rerun` are rejected before dynamics.
-- The Git history changed in v2.1. If you cloned the repository before
-  v2.1, make a fresh clone instead of using `git pull`. The `v1.1` tag
-  remains available.
+## GPU requirements
 
-## What this version provides
-
-- GaMD total-potential, dihedral, and dual-boost modes.
-- An automatic GPU-resident GaMD path selected with `-update gpu`.
-- GPU force correction, device-side scale evaluation, resident energy and
-  global histories, buffered GaMD output, and eligible CUDA Graphs.
-- NVT simulations and C-rescale NPT simulations with isotropic or
-  semiisotropic pressure coupling.
-- Checkpoint-aware GaMD restart files and deterministic reconciliation of GaMD
-  text output after continuation.
-
-
-## Supported production target
-
-The validated high-performance configuration is:
+Use the following configuration for GPU-resident GaMD:
 
 - Linux, mixed precision, and an NVIDIA CUDA build.
 - One PP rank and one GPU: `-ntmpi 1`.
@@ -117,8 +85,13 @@ nstcalcenergy = 1
 nstfout       = 0
 ```
 
-Keep the remaining thermostat, constraints, cutoffs, output cadence, and other
-simulation settings appropriate for the physical system.
+Generate the TPR with this build's `gmx grompp`. A TPR without the GaMD flag
+runs ordinary MD, even if `gamd.in` is present. Both CPU and GPU modes require
+`integrator = md` and `nstcalcenergy = 1` because GaMD uses the potential
+energy at every step. The `mdrun -rerun` option is not supported.
+
+Choose the thermostat, constraints, cutoffs and output intervals for your
+system.
 
 ### 2. Create `gamd.in`
 
@@ -179,7 +152,6 @@ gmx mdrun \
   -update gpu
 ```
 
-
 Confirm the selected path in `gamd.log`:
 
 ```bash
@@ -192,7 +164,6 @@ A supported run reports:
 GaMD execution mode: GPU resident.
 CUDA Graph eligibility enabled automatically for GPU-resident GaMD.
 ```
-
 
 With host-only energy terms (for example `DispCorr = EnerPres`, an umbrella
 potential, or the PME background correction for a system with net charge),
@@ -470,7 +441,7 @@ The GaMD-specific filenames are fixed and are not renamed by `-deffnm`.
 
 ### Scientific-definition note
 
-As in v2.1, the GaMD "dihedral" boost group contains proper periodic,
+The GaMD "dihedral" boost group contains proper periodic,
 Ryckaert-Bellemans/Fourier, and CMAP energy and forces. CPU and GPU paths use
 the same definition, but this is not numerically identical to an Amber-style
 proper-dihedral-only partition for a topology that contains CMAP terms.
@@ -504,7 +475,7 @@ warning when the planned run ends before stage 5.
 
 ### Moving between CPU and GPU runs
 
-CPU SIMD kernels now accumulate cluster and self contributions in double
+CPU SIMD kernels accumulate cluster and self contributions in double
 precision for a single energy group, and use double-precision bins and
 reduction for multiple energy groups. This also affects ordinary MD.
 Older CPU runs, especially with multiple `energygrps` or few nonbonded
@@ -522,7 +493,7 @@ from different replicas or production segments.
 ## Citation, license, and support
 
 Please cite both GROMACS and the GaMD method when using this software in
-research. 
+research.
 The original GaMD method is described in:
 
 - Miao, Y.; Feher, V. A.; McCammon, J. A. *Gaussian Accelerated Molecular
@@ -536,4 +507,4 @@ version 2.1 or later. See [`COPYING`](COPYING) and [`AUTHORS`](AUTHORS).
 For questions or bug reports specific to this fork, open an issue at
 <https://github.com/math-diff/gromacs-gamd/issues>.
 
-Author Email：yuefeng_yang@mail.ustc.edu.cn
+Author email: yuefeng_yang@mail.ustc.edu.cn

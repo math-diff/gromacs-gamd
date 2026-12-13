@@ -3,10 +3,10 @@
 Gaussian accelerated molecular dynamics (GaMD)
 ==============================================
 
-This page describes the GaMD extension in this downstream development tree.
-It is based on GROMACS 2025.4 and is not a statement that the feature has been
-accepted upstream. See :doc:`../../dev-manual/gamd-upstream` for integration
-boundaries and the proposed contribution sequence.
+This extension to GROMACS 2025.4 implements total-potential, dihedral and
+dual-boost GaMD. This chapter describes how to select a boost, interpret
+its output and resume a simulation. For the implementation, see
+:doc:`../../dev-manual/gamd-upstream`.
 
 The original method is described by Y. Miao, V. A. Feher, and J. A. McCammon,
 *Journal of Chemical Theory and Computation* **11**, 3584--3595 (2015),
@@ -106,10 +106,11 @@ compatibility; it does not override those component selections.
 
 The five stages are conventional preparation, conventional statistics, boost
 preparation, boosted statistics, and fixed-parameter production. The two
-preparation stages do not update statistics. Stage four accumulates the
-boosted total potential while retaining the existing dihedral statistics
-convention. Thresholds update at the conventional-statistics boundary and
-during stage four. ``irest_gamd=1`` resumes initialized parameters in production.
+preparation stages do not update statistics. In stage four, the total-potential
+statistics use :math:`V_P + B_D + B_P`, while the dihedral statistics use
+:math:`V_D`. A disabled component contributes zero bias. Thresholds update at
+the conventional-statistics boundary and during stage four. ``irest_gamd=1``
+resumes initialized parameters in production.
 
 Input, output, and continuation
 -------------------------------
@@ -306,20 +307,4 @@ is requested for that step so the snapshot uses its current force weights.
 
 ``GMX_GAMD_FORCE_DEBUG_FILE`` retains the final-force dump in its current force
 buffer's atom order. Explicit requests for either file report open, write,
-flush, or close errors instead of silently disabling output. The former raw CPU
-bonded-evaluation trace ``GMX_GAMD_DIH_RAW_DEBUG_FILE`` has been removed, so
-the native bonded kernels carry no GaMD hooks; the variable is no longer read.
-The one-time workload printout ``GMX_GAMD_GPU_DIAGNOSTICS`` has also been
-removed and is no longer read.
-
-Verification
-------------
-
-``AppliedForcesUnitTest`` contains analytical single/dual-boost values,
-finite-difference checks of the quadratic and training tangent against the
-force composition, threshold branches, population statistics, restart counters, and
-input failures. CPU and CUDA compile the same bias evaluator. Integration
-validation additionally needs numerical GPU shadows, all supported continuation
-ensembles, CUDA memory checking, and matched production-equivalent benchmarks.
-Long-time trajectory equality is not a suitable sole criterion for stochastic
-or chaotic simulations.
+flush, or close errors instead of silently disabling output.
