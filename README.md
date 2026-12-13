@@ -1,4 +1,4 @@
-# GROMACS 2025.4 with GPU-accelerated GaMD v2.1
+# GROMACS 2025.4 with GPU-accelerated GaMD v2.2
 
 This repository is an **unofficial, modified distribution of GROMACS 2025.4**
 that adds Gaussian accelerated molecular dynamics (GaMD), including a
@@ -8,7 +8,26 @@ It is not an official GROMACS release and is not maintained or endorsed by the
 GROMACS development team. Report problems with this fork in this repository,
 not in the upstream GROMACS issue tracker.
 
-## Changes since v1.1
+## Upgrading from v2.1
+
+Rebuild GROMACS from the `v2.2` tag before continuing a simulation. This release
+fixes GPU trajectory synchronization, periodic virial and CMAP calculations,
+and CPU nonbonded energy accumulation. The stage 4 training convention is
+unchanged.
+
+- **Restarting a run:** Keep the checkpoint and both GaMD restart files
+  together. The loader now checks the training window and bias parameters
+  before it updates the output files. Older builds cannot read the new
+  version 4 training snapshots. See [Restart and continuation](#restart-and-continuation).
+- **Checking an older trajectory:** If you used CUDA Graphs, verify that
+  frames written between host updates match their reported steps before
+  reweighting. For fixed-bias analysis, use only
+  [stage 5 frames matched by MD step](#select-frames-for-fixed-bias-reweighting).
+- **Handling low force weights:** If an older run clipped a weight during
+  training, retrain with v2.2. Production now stops when an active boost's
+  raw force weight falls below 0.01. Do not reuse clipped production samples.
+
+## Upgrading from v1.1
 
 - GaMD is enabled only by `gamd = yes` in the MDP file. The `GMX_USE_GAMD`
   environment variable is no longer read, so a TPR prepared without
@@ -17,9 +36,9 @@ not in the upstream GROMACS issue tracker.
 - Every GaMD run, including `-update cpu`, requires `integrator = md` and
   `nstcalcenergy = 1`. Other integrators, other `nstcalcenergy` values, and
   `mdrun -rerun` are rejected before dynamics.
-- v2.1 has a new Git history. The previous release is kept as the `v1.1` tag;
-  a clone made before v2.1 cannot be updated with `git pull` and should be
-  cloned again.
+- The Git history changed in v2.1. If you cloned the repository before
+  v2.1, make a fresh clone instead of using `git pull`. The `v1.1` tag
+  remains available.
 
 ## What this version provides
 
@@ -67,13 +86,13 @@ The complete upstream build documentation remains available in
 The following installs into the default prefix `/usr/local/gromacs`:
 
 ```bash
-git clone https://github.com/math-diff/gromacs-gamd.git
+git clone --branch v2.2 https://github.com/math-diff/gromacs-gamd.git
 cd gromacs-gamd
 mkdir build
 cd build
 cmake .. \
   -DGMX_GPU=CUDA \
-  -DGMX_BUILD_OWN_FFTW=ON \
+  -DGMX_BUILD_OWN_FFTW=ON
 
 make -j 8
 make install
@@ -451,7 +470,7 @@ The GaMD-specific filenames are fixed and are not renamed by `-deffnm`.
 
 ### Scientific-definition note
 
-In v2.1, the GaMD "dihedral" boost group contains proper periodic,
+As in v2.1, the GaMD "dihedral" boost group contains proper periodic,
 Ryckaert-Bellemans/Fourier, and CMAP energy and forces. CPU and GPU paths use
 the same definition, but this is not numerically identical to an Amber-style
 proper-dihedral-only partition for a topology that contains CMAP terms.
