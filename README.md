@@ -1,4 +1,4 @@
-# GROMACS 2025.4 with GPU-accelerated GaMD v2.2
+# GROMACS 2025.4 with GPU-accelerated GaMD v2.2.1
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -56,7 +56,7 @@ The complete upstream build documentation remains available in
 The following installs into the default prefix `/usr/local/gromacs`:
 
 ```bash
-git clone --branch v2.2 https://github.com/math-diff/gromacs-gamd.git
+git clone --branch v2.2.1 https://github.com/math-diff/gromacs-gamd.git
 cd gromacs-gamd
 mkdir build
 cd build

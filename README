@@ -1,4 +1,4 @@
-       GROMACS 2025.4 with GPU-accelerated GaMD v2.2
+       GROMACS 2025.4 with GPU-accelerated GaMD v2.2.1
 
 This is a modified distribution of GROMACS. See README.md for installation,
 GaMD input examples, checkpoint continuation and reweighting instructions.

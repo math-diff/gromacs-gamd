@@ -1,4 +1,4 @@
-# GROMACS 2025.4 · GPU 加速版 GaMD v2.2
+# GROMACS 2025.4 · GPU 加速版 GaMD v2.2.1
 
 [English](README.md) | **简体中文**
 
@@ -41,10 +41,10 @@
 
 ### 编译 CUDA 版本
 
-以下命令检出 `v2.2` 标签，并将程序安装到默认目录 `/usr/local/gromacs`。执行 `make install` 时需要对该目录有写入权限。
+以下命令检出 `v2.2.1` 标签，并将程序安装到默认目录 `/usr/local/gromacs`。执行 `make install` 时需要对该目录有写入权限。
 
 ```bash
-git clone --branch v2.2 https://github.com/math-diff/gromacs-gamd.git
+git clone --branch v2.2.1 https://github.com/math-diff/gromacs-gamd.git
 cd gromacs-gamd
 mkdir build
 cd build
