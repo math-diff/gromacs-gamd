@@ -202,12 +202,16 @@ protected:
     std::unique_ptr<GaMDMDModule> gaMDModule_ = std::make_unique<GaMDMDModule>();
 };
 
-const std::string c_validGaMDRestart =
-        "version 3\nsaved_step 10\nproduction_restart 1\n"
-        "params 1 1 1 1 10 20 10 20 10 50 25.104 25.104\n"
-        "windowP 0 0 0\nwindowD 0 0 0\n"
-        "statP 10 0 5 2 0 2 10 1 0.1\n"
-        "statD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+std::string productionRestartWithInterval(int interval)
+{
+    return "version 3\nsaved_step 10\nproduction_restart 1\n"
+           "params 1 1 1 1 10 20 10 20 10 " + std::to_string(interval) + " 25.104 25.104\n"
+           "windowP 0 0 0\nwindowD 0 0 0\n"
+           "statP 10 0 5 2 0 2 10 1 0.1\n"
+           "statD -1e99 1e99 0 0.001 0 0 0 0 0\n";
+}
+
+const std::string c_validGaMDRestart = productionRestartWithInterval(50);
 
 void writeGaMDProductionInput(const std::string& restartContents)
 {
@@ -246,6 +250,20 @@ TEST(GaMDModuleOwnershipTest, LoggerComesFromSimulationSetup)
     MDModulesNotifiers notifiers;
     module.subscribeToSimulationSetupNotifications(&notifiers);
     notifiers.simulationSetupNotifier_.notify(log.logger());
+    validateGaMDGpuShadowEnergy(module.diagnostics().logger(), 1, GaMDStepResult{}, GaMDStepResult{});
+}
+
+TEST(GaMDModuleOwnershipTest, LoggerFollowsReopenedLogFile)
+{
+    // 追加续跑时，mdrun 先通知模块，再把同一个日志对象改接到重新打开的日志文件。
+    LoggerTestHelper reopenedLog;
+    reopenedLog.expectEntryMatchingRegex(MDLogger::LogLevel::Info, "GaMD GPU energy shadow");
+    GaMDMDModule       module;
+    MDModulesNotifiers notifiers;
+    MDLogger           mdlog;
+    module.subscribeToSimulationSetupNotifications(&notifiers);
+    notifiers.simulationSetupNotifier_.notify(mdlog);
+    mdlog = reopenedLog.logger();
     validateGaMDGpuShadowEnergy(module.diagnostics().logger(), 1, GaMDStepResult{}, GaMDStepResult{});
 }
 
@@ -678,6 +696,187 @@ TEST_F(GaMDTest, MissingPastColumnRequiresAnIntactCopyOfThatStep)
     EXPECT_EQ(readLastNumericColumns("gamd-reweight.dat").at(8), 2);
 }
 
+TEST_F(GaMDTest, StepNumberCutByPowerLossDoesNotBlockContinuation)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    // 第 15 步只写到步号的第一位，不能当成残缺的第 1 步。
+    std::ofstream("gamd-reweight.dat") << "1 9 0 0 1 1 1 0 0\n1 1";
+    gaMDModule_->prepareStep(10, false, true);
+    EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 1);
+    EXPECT_EQ(readLastNumericColumns("gamd-reweight.dat").at(1), 9);
+}
+
+TEST_F(GaMDTest, DelimitedPastStepCannotBeDiscardedAsACutNumber)
+{
+    TestFileManager fileManager;
+    for (const char* filename : { "gamd-reweight.dat", "gamd-para.dat" })
+    {
+        ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                         / TestFileManager::getTestSpecificFileNameRoot());
+        writeGaMDProductionInput(c_validGaMDRestart);
+        GaMDDiagnostics diagnostics;
+        for (const std::string damaged : { "1 8\n", "1 8 \t" })
+        {
+            std::ofstream(filename) << damaged;
+            GaMDRuntime runtime(diagnostics);
+            EXPECT_THROW_GMX(runtime.prepareStep(10, false, true), InconsistentInputError);
+            EXPECT_EQ(TextReader::readFileToString(std::filesystem::path(filename)), damaged);
+        }
+    }
+}
+
+TEST_F(GaMDTest, EmptyOutputFilesStillGetTheirHeader)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    std::ofstream("gamd.in")
+            << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 1\npara_nst 1\nsigma0P 6\n";
+    // 文件刚建好、表头还没写进去就被强杀，留下的是空文件。
+    std::ofstream("gamd-reweight.dat") << "";
+    std::ofstream("gamd-para.dat") << "";
+    gaMDModule_->prepareStep(10, false, true);
+    gaMDModule_->finalizeCurrentStep(10, 8.0, 0.0);
+    for (const char* filename : { "gamd-reweight.dat", "gamd-para.dat" })
+    {
+        const std::string text = TextReader::readFileToString(std::filesystem::path(filename));
+        EXPECT_EQ(text.substr(0, 7), "# GaMD ") << filename;
+        EXPECT_EQ(countNumericRows(filename), 1) << filename;
+    }
+}
+
+TEST_F(GaMDTest, MissingWeightsBeforeTheCheckpointAreReported)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    // 快照每 4 步输出一次，从第 10 步续跑以前应有第 8 步。
+    writeGaMDProductionInput(productionRestartWithInterval(4));
+    for (const std::string rows : { "", "4 4 0 0 1 1 1 0 0\n", "4 4 0 0 1 1 1 0 0\n4 8 0 0 1 1 1 0 0\n" })
+    {
+        if (!rows.empty())
+        {
+            std::ofstream("gamd-reweight.dat") << rows;
+        }
+        LoggerTestHelper log;
+        if (rows.find("4 8 ") != std::string::npos)
+        {
+            log.expectNoEntries(MDLogger::LogLevel::Warning);
+        }
+        else
+        {
+            log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning, rows.empty() ? "step 8.*is none" : "step 8.*is 4");
+        }
+        GaMDDiagnostics diagnostics;
+        diagnostics.setLogger(log.logger());
+        GaMDRuntime runtime(diagnostics);
+        runtime.prepareStep(10, false, true);
+    }
+}
+
+TEST_F(GaMDTest, ReplayRowDoesNotHideMissingWeightHistory)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    const std::string      restart = productionRestartWithInterval(1);
+    std::ofstream("gamd-reweight.dat") << "1 10 0 0 1 1 1 0 0\n";
+    // 第 10 步可以重放，第 9 步不能。进度注释损坏只影响提示的确定性。
+    for (const std::string hint : { "9", "bad", "10", "9 11" })
+    {
+        writeGaMDProductionInput(restart + "# reweight_before_saved_step " + hint + "\n");
+        LoggerTestHelper log;
+        const char* expected = hint == "9" ? "is incomplete.*step 9" : "may be incomplete.*step 9";
+        log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning, expected);
+        GaMDDiagnostics diagnostics;
+        diagnostics.setLogger(log.logger());
+        GaMDRuntime run(diagnostics);
+        run.prepareStep(10, false, true);
+    }
+
+    // 旧快照落后一步时，保存步的行可能已在转生产时移除。只要求第 9 步。
+    writeGaMDProductionInput(restart + "# reweight_before_saved_step 9\n");
+    std::ofstream("gamd-reweight.dat") << "1 9 0 0 1 1 1 0 0\n";
+    LoggerTestHelper log;
+    log.expectNoEntries(MDLogger::LogLevel::Warning);
+    GaMDDiagnostics diagnostics;
+    diagnostics.setLogger(log.logger());
+    GaMDRuntime lagged(diagnostics);
+    lagged.prepareStep(11, false, true);
+}
+
+TEST_F(GaMDTest, RestartDoesNotExtrapolateTheOutputIntervalIntoThePast)
+{
+    TestFileManager fileManager;
+    for (const int start : { 0, 101 })
+    {
+        ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                         / TestFileManager::getTestSpecificFileNameRoot());
+        writeGaMDProductionInput(c_validGaMDRestart);
+        LoggerTestHelper log;
+        log.expectNoEntries(MDLogger::LogLevel::Warning);
+        GaMDDiagnostics diagnostics;
+        diagnostics.setLogger(log.logger());
+        const auto segment = [&](int first, int last, bool continuation)
+        {
+            GaMDRuntime run(diagnostics);
+            for (int step = first; step <= last; ++step)
+            {
+                run.setCheckpointingThisStep(step == last);
+                run.prepareStep(step, false, step == first && continuation);
+                run.finalizeCurrentStep(step, 8.0, 0.0, nullptr);
+                run.writeRestartState(step);
+            }
+        };
+        const int checkpoint = start == 0 ? 10 : 110;
+        segment(start, checkpoint, false);
+        // 间隔从 50 改成 4。两次起跑都还没写过权重，下一条应在 12 或 112。
+        std::ofstream("gamd.in")
+                << "igamd 1\nirest_gamd 1\niE 1\niEP 1\nreweight_nst 4\nsigma0P 6\n";
+        segment(checkpoint, checkpoint + 1, true);
+        segment(checkpoint + 1, checkpoint + 2, true);
+        ASSERT_EQ(countNumericRows("gamd-reweight.dat"), 1);
+        EXPECT_EQ(readLastNumericColumns("gamd-reweight.dat").at(1), checkpoint + 2);
+        // 首条权重恰好是检查点行。重放可以补回该行，不应报警。
+        std::ofstream("gamd-reweight.dat") << "";
+        segment(checkpoint + 2, checkpoint + 2, true);
+        EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 1);
+    }
+}
+
+TEST_F(GaMDTest, OnlyTrainingSnapshotsAreReportedAsUnfinishedTraining)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    // 用生产快照开始新的一段：第 10 步是生产的步号，与训练长度无关。
+    writeGaMDProductionInput(c_validGaMDRestart);
+    LoggerTestHelper productionLog;
+    productionLog.expectNoEntries(MDLogger::LogLevel::Warning);
+    GaMDDiagnostics productionDiagnostics;
+    productionDiagnostics.setLogger(productionLog.logger());
+    GaMDRuntime production(productionDiagnostics);
+    production.prepareStep(0, false);
+
+    // 训练停在第三阶段就改成 irest_gamd=1 续跑，应当提醒。
+    std::string restart = c_validGaMDRestart;
+    const std::string productionStep = "saved_step 10\nproduction_restart 1";
+    restart.replace(restart.find(productionStep),
+                    productionStep.size(),
+                    "saved_step 25\nproduction_restart 0");
+    writeGaMDProductionInput(restart);
+    LoggerTestHelper trainingLog;
+    trainingLog.expectEntryMatchingRegex(MDLogger::LogLevel::Warning, "before the adaptive boost-stat stage ended");
+    GaMDDiagnostics trainingDiagnostics;
+    trainingDiagnostics.setLogger(trainingLog.logger());
+    GaMDRuntime training(trainingDiagnostics);
+    training.prepareStep(25, false, true);
+}
+
 TEST_F(GaMDTest, NonFiniteRowsNeedAValidCopyOrReplay)
 {
     TestFileManager        fileManager;
@@ -945,7 +1144,8 @@ TEST_F(GaMDTest, RestartRejectsInvalidStageCounters)
     const auto      directory =
             fileManager.getOutputTempDirectory() / TestFileManager::getTestSpecificFileNameRoot();
     ScopedWorkingDirectory           workingDirectory(directory);
-    const std::array<std::string, 3> invalidParameters = {
+    const std::array<std::string, 4> invalidParameters = {
+        "params 1 1 1 1 10 20 10 20 10 0 25.104 25.104",
         "params 1 1 1 1 10 20 10 20 0 50 25.104 25.104",
         "params 1 1 1 1 0 9223372036854775806 0 2 1 50 25.104 25.104",
         "params 1 1 1 1 10 20 10 20 3 50 25.104 25.104"
@@ -1849,7 +2049,7 @@ TEST_F(GaMDTest, RestartReadsAllSupportedVersions)
         const auto directory = fileManager.getOutputTempDirectory()
                                / TestFileManager::getTestSpecificFileNameRoot() / std::to_string(version);
         ScopedWorkingDirectory workingDirectory(directory);
-        std::string            restart = c_validGaMDRestart;
+        std::string            restart = productionRestartWithInterval(4);
         restart.replace(restart.find("version 3"),
                         std::string("version 3").size(),
                         "version " + std::to_string(version));
@@ -1868,6 +2068,14 @@ TEST_F(GaMDTest, RestartReadsAllSupportedVersions)
         const GaMDStepPlan& plan = gaMDModule_->prepareStep(0);
         EXPECT_EQ(plan.bias.stage, GaMDStage::Production);
         EXPECT_DOUBLE_EQ(plan.bias.thresholdP, 10.0);
+
+        // 旧版快照虽没有生产标志，续跑时也要提醒缺失的生产权重。
+        LoggerTestHelper log;
+        log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning, "step 8.*is none");
+        GaMDDiagnostics diagnostics;
+        diagnostics.setLogger(log.logger());
+        GaMDRuntime resumed(diagnostics);
+        resumed.prepareStep(10, false, true);
     }
 }
 

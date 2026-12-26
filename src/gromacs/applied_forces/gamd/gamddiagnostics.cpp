@@ -453,7 +453,7 @@ GaMDDiagnostics::~GaMDDiagnostics()
 
 void GaMDDiagnostics::setLogger(const MDLogger& logger)
 {
-    logger_ = logger;
+    logger_ = &logger;
 }
 
 const GaMDForceOverrides& GaMDDiagnostics::forceOverrides()
@@ -528,7 +528,7 @@ void GaMDDiagnostics::dumpFinalForces(const int64_t step, const ArrayRef<const R
 void GaMDDiagnostics::logResidentEnergy()
 {
     // 控温和质心校正按各自的物理周期执行，与日志频率无关。
-    GMX_LOG(logger_.info)
+    GMX_LOG(logger().info)
             .asParagraph()
             .appendText(
                     "[GaMD GPU INFO] Device-resident production energy enabled; host staging "

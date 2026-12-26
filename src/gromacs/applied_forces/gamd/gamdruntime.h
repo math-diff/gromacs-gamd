@@ -208,7 +208,10 @@ private:
     bool    checkpointingThisStep_           = false;
     bool    bufferedProductionOutputEnabled_ = false;
     int64_t retainedParameterStep_           = -1;
-    int64_t retainedReweightStep_            = -1;
+    //! Keep the previous row because the saved step itself can be replayed or replaced.
+    int64_t lastReweightStep_                = -1;
+    int64_t previousReweightStep_            = -1;
+    bool    estimatedReweightStep_           = false;
     bool    warnedPotentialScaleFloor_       = false;
     bool    warnedDihedralScaleFloor_        = false;
     int     debug_                           = 0;

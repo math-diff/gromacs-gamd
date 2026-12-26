@@ -202,7 +202,19 @@ A complete output row ends with a newline and has finite numeric fields.
 Only the seven parameter columns of an inactive boost may contain NaN.
 An invalid or incomplete row with a known step before the replay step
 requires an intact copy of that row. Restore the file before continuing
-if no complete copy remains.
+if no complete copy remains. Whitespace after column 2, including a newline,
+identifies a complete step number. If the file ends inside that number,
+the reader discards the ambiguous fragment.
+
+The optional ``# reweight_before_saved_step`` comment records the last weight
+step written strictly before ``saved_step``, or ``-1`` if there was none.
+On continuation, a missing record at that step triggers a warning. The saved
+step itself can be replayed or replaced when switching to production.
+Older readers ignore the comment. If it is absent or invalid, the reader
+estimates the previous step from the saved interval and stage. This estimate
+can be inaccurate after a nonzero start or a change to ``reweight_nst``.
+This diagnostic does not check the entire history or stop the simulation.
+
 Stage exports preserve the snapshot paired with the latest native checkpoint
 in ``gamd-restart-prev.dat`` until the next checkpoint replaces it.
 Counters and their text formatting are 64 bit.

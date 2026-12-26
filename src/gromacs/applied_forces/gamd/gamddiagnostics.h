@@ -93,10 +93,10 @@ public:
     //! Disables assignment of diagnostic files and per-simulation state.
     GaMDDiagnostics& operator=(const GaMDDiagnostics&) = delete;
 
-    //! 保存引擎提供的日志目标；默认日志对象不输出消息，便于独立测试。
+    //! 记住引擎的日志对象；追加续跑时，引擎会把同一个对象改接到重新打开的日志文件。
     void setLogger(const MDLogger& logger);
-    //! 返回当前模拟的日志接口。
-    const MDLogger& logger() const { return logger_; }
+    //! 返回当前模拟的日志接口；没有设置时不输出消息，便于独立测试。
+    const MDLogger& logger() const { return *logger_; }
 
     //! Read once on first GaMD use; ordinary simulations never request overrides.
     const GaMDForceOverrides& forceOverrides();
@@ -124,7 +124,8 @@ public:
     void logResidentEnergy();
 
 private:
-    MDLogger logger_;
+    MDLogger        silentLogger_;
+    const MDLogger* logger_ = &silentLogger_;
 
     bool               forceOverridesRead_ = false;
     GaMDForceOverrides forceOverrides_;

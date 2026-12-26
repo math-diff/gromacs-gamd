@@ -38,15 +38,18 @@
  */
 #include "gmxpre.h"
 
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,7 +113,7 @@ const char* const c_parameterFileHeader =
 
 /*! \internal \brief Opens a legacy text output on first use and returns the borrowed handle.
  *
- * Continuations append to the existing file; a new file starts with its header.
+ * Continuations append to the existing file; a new or empty file starts with its header.
  */
 FILE* openGaMDTextOutput(FilePtr* file, const char* filename, const char* header)
 {
@@ -119,13 +122,13 @@ FILE* openGaMDTextOutput(FilePtr* file, const char* filename, const char* header
         return file->get();
     }
 
-    const bool outputFileExists = fileExists(filename);
     file->reset(std::fopen(filename, "a"));
     if (*file == nullptr)
     {
         GMX_THROW(FileIOError(formatString("Failed to open %s for writing.", filename)));
     }
-    if (!outputFileExists)
+    // 刚建好文件就被强杀时会留下空文件，续跑时也要补上表头。
+    if (std::fseek(file->get(), 0, SEEK_END) == 0 && std::ftell(file->get()) == 0)
     {
         std::fprintf(file->get(), "%s", header);
         flushAndSyncGaMDFile(file->get(), filename);
@@ -136,11 +139,16 @@ FILE* openGaMDTextOutput(FilePtr* file, const char* filename, const char* header
 //! 只有参数表会给未启用的偏置分量写入 NaN。
 constexpr int c_parameterColumns = 17;
 
+//! Optional output history. A v1-v4 reader that predates this hint sees a comment.
+constexpr char c_reweightBeforeTag[] = "# reweight_before_saved_step ";
+
 /*! \internal \brief Validates a complete legacy output row, including NaN placeholders. */
 bool parseGaMDTextRow(const std::string& line, int expectedColumns, int boostType, int64_t* step)
 {
     const std::vector<std::string> tokens = splitString(line);
-    if (tokens.size() < 2)
+    // 只有步号紧接文件末尾时才可能只写了一半。空格、制表符或换行都能确定步号。
+    if (tokens.size() < 2
+        || (tokens.size() == 2 && !std::isspace(static_cast<unsigned char>(line.back()))))
     {
         return false;
     }
@@ -149,7 +157,8 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int boostTyp
     {
         // 即使后面的列丢失，也要先弄清这是过去的样本还是可以重算的本步。
         *step = int64FromString(tokens[1].c_str());
-        if (static_cast<int>(tokens.size()) != expectedColumns)
+        // 即使末列仍能解析，缺少换行的数值也可能已经截断。
+        if (line.back() != '\n' || static_cast<int>(tokens.size()) != expectedColumns)
         {
             return false;
         }
@@ -187,17 +196,20 @@ bool parseGaMDTextRow(const std::string& line, int expectedColumns, int boostTyp
  * restart file is the commit record, and on load each text file is atomically
  * rebuilt to contain exactly one complete row per step through savedStep.
  * Re-running this repair after another interruption is safe and idempotent. */
-/*! \internal \brief Atomically retains complete unique output rows through the checkpoint step. */
-bool reconcileGaMDTextFile(const char*     filename,
-                           int             expectedColumns,
-                           int             boostType,
-                           int64_t         savedStep,
-                           int64_t         replayStep,
-                           const MDLogger& logger)
+/*! \internal \brief Atomically retains complete unique output rows through the checkpoint step.
+ *
+ * \returns the retained rows so the caller can check a particular step without rereading the file.
+ */
+std::map<int64_t, std::string> reconcileGaMDTextFile(const char*     filename,
+                                                     int             expectedColumns,
+                                                     int             boostType,
+                                                     int64_t         savedStep,
+                                                     int64_t         replayStep,
+                                                     const MDLogger& logger)
 {
     if (!fileExists(filename))
     {
-        return false;
+        return {};
     }
 
     TextReader input(filename);
@@ -212,19 +224,17 @@ bool reconcileGaMDTextFile(const char*     filename,
     std::string                    line;
     while (input.readLine(&line))
     {
-        // 即使最后一个数字还能解析，缺少写入器的行末换行也可能意味着它被截短。
-        const bool terminated = !line.empty() && line.back() == '\n';
-        if (terminated)
-        {
-            line.pop_back();
-        }
-        const auto first = line.find_first_not_of(" \t\r");
+        const auto first = line.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
         {
             continue;
         }
         if (line[first] == '#' || line[first] == ';')
         {
+            if (line.back() == '\n')
+            {
+                line.pop_back();
+            }
             if (seenHeaders.insert(line).second)
             {
                 headers.push_back(line);
@@ -233,7 +243,7 @@ bool reconcileGaMDTextFile(const char*     filename,
         }
 
         int64_t rowStep = -1;
-        if (!parseGaMDTextRow(line, expectedColumns, boostType, &rowStep) || !terminated)
+        if (!parseGaMDTextRow(line, expectedColumns, boostType, &rowStep))
         {
             if (rowStep >= 0 && rowStep < replayStep)
             {
@@ -281,10 +291,9 @@ bool reconcileGaMDTextFile(const char*     filename,
     {
         std::fprintf(fp, "%s\n", header.c_str());
     }
-    for (const auto& [rowStep, row] : rowsByStep)
+    for (const auto& row : rowsByStep)
     {
-        (void)rowStep;
-        std::fprintf(fp, "%s\n", row.c_str());
+        std::fputs(row.second.c_str(), fp);
     }
     flushAndSyncGaMDFile(fp, tmpName.c_str());
     if (std::fclose(outputFile.release()) != 0)
@@ -309,7 +318,7 @@ bool reconcileGaMDTextFile(const char*     filename,
                                      futureRows,
                                      duplicateRows);
     }
-    return rowsByStep.count(savedStep) != 0;
+    return rowsByStep;
 }
 
 /*! \internal \brief Writes all persisted statistics in the legacy column order. */
@@ -402,6 +411,9 @@ void GaMDRuntime::writeRestartState(int64_t step)
     }
     std::fprintf(fp, "saved_step %" PRId64 "\n", step);
     std::fprintf(fp, "production_restart %d\n", parameters_.restartMode);
+    // 转生产时本步记录可以被替换，甚至不再输出。只承诺保存步之前的实写行。
+    const int64_t lastBefore = lastReweightStep_ < step ? lastReweightStep_ : previousReweightStep_;
+    std::fprintf(fp, "%s%" PRId64 "\n", c_reweightBeforeTag, lastBefore);
 
     // 参数也写出，续跑时做一致性检查
     std::fprintf(fp,
@@ -498,6 +510,8 @@ struct GaMDRestartState
     bool productionRestart = false;
     //! Whether the input explicitly supplied the production-mode field.
     bool hasProductionRestart = false;
+    //! Older snapshots do not carry the actual output history.
+    std::optional<int64_t> reweightBeforeSavedStep;
     //! Bias in effect before the saved adaptive step updated the statistics.
     GaMDBiasParameters replayBias;
     //! Persisted physical and stage parameters.
@@ -532,6 +546,19 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*            file
         while (input.readLine(&line))
         {
             lineNumber++;
+            // 这条注释只用于缺行提醒。损坏或重复时按旧快照处理，不影响偏置状态。
+            if (startsWith(line, c_reweightBeforeTag))
+            {
+                int64_t            recorded;
+                std::istringstream value(line.substr(sizeof(c_reweightBeforeTag) - 1));
+                state.reweightBeforeSavedStep.reset();
+                if (fields.insert(c_reweightBeforeTag).second && line.back() == '\n'
+                    && (value >> recorded) && (value >> std::ws).eof())
+                {
+                    state.reweightBeforeSavedStep = recorded;
+                }
+                continue;
+            }
             const std::vector<std::string>    fieldsInLine = splitGaMDInputLine(line);
             const ArrayRef<const std::string> columns(fieldsInLine);
             if (columns.empty())
@@ -710,7 +737,7 @@ std::optional<GaMDRestartState> readGaMDRestartState(const char*            file
     if (state.savedStep < 0 || !validStats(state.potentialStatistics) || !validStats(state.dihedralStatistics)
         || (state.version >= 2
             && (!validWindowStats(state.potentialWindow) || !validWindowStats(state.dihedralWindow)))
-        || !std::isfinite(state.parameters.potentialSigmaLimit)
+        || state.parameters.reweightInterval <= 0 || !std::isfinite(state.parameters.potentialSigmaLimit)
         || !std::isfinite(state.parameters.dihedralSigmaLimit))
     {
         *error = "GaMD restart contains invalid or non-finite saved state.";
@@ -952,14 +979,13 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
         dihedralWindowStatistics_  = {};
     }
 
+    const bool inferredProductionRestart = explicitProductionRestart && !savedState.hasProductionRestart
+                                           && savedState.savedStep < savedParameters.conventionalEnd;
+    const bool restartFileIsProductionRestart = savedState.productionRestart || inferredProductionRestart;
     if (explicitProductionRestart)
     {
         const int64_t restartNtcmd = savedParameters.conventionalEnd;
         const int64_t restartNteb  = savedParameters.boostLength;
-        const bool    inferredProductionRestart =
-                (!savedState.hasProductionRestart && savedState.savedStep < restartNtcmd);
-        const bool restartFileIsProductionRestart =
-                (savedState.productionRestart || inferredProductionRestart);
 
         if (savedState.savedStep < restartNtcmd && !restartFileIsProductionRestart)
         {
@@ -1013,7 +1039,8 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
                         "from gamd.in and uses the values stored in gamd-restart.dat.\n",
                         parameters_.restartMode);
 
-        if (!fromCheckpoint && savedState.savedStep < restartNtcmd + restartNteb)
+        // 生产快照的步号从 0 重新计起，不能拿来判断训练是否做完。
+        if (!restartFileIsProductionRestart && savedState.savedStep < restartNtcmd + restartNteb)
         {
             GMX_LOG(diagnostics_.logger().warning)
                     .asParagraph()
@@ -1070,29 +1097,64 @@ void GaMDRuntime::loadRestartStateIfNeeded(int64_t step, bool fromCheckpoint)
                         step);
     }
 
-    if (fromCheckpoint && !replaceTrainingRows_)
+    if (fromCheckpoint)
     {
-        reconcileTextOutput(savedState.savedStep, step);
+        const auto recorded = savedState.reweightBeforeSavedStep;
+        if (recorded && (*recorded == -1 || (*recorded > 0 && *recorded < savedState.savedStep)))
+        {
+            previousReweightStep_ = *recorded;
+        }
+        else
+        {
+            // 旧快照没有实际输出进度。另起生产或改过间隔时，只能估计。
+            const int64_t before  = savedState.savedStep - 1;
+            const int64_t lastRow = before - before % savedParameters.reweightInterval;
+            if (lastRow > 0
+                && (restartFileIsProductionRestart
+                    || savedParameters.stageAt(lastRow) >= GaMDStage::BoostPreparation))
+            {
+                previousReweightStep_  = lastRow;
+                estimatedReweightStep_ = true;
+            }
+        }
+        if (!replaceTrainingRows_)
+        {
+            reconcileTextOutput(savedState.savedStep, step);
+        }
     }
 }
 
 void GaMDRuntime::reconcileTextOutput(int64_t throughStep, int64_t replayStep)
 {
-    // 一份文件完整不代表另一份也完整，必须分别判断是否需要补写。
-    if (reconcileGaMDTextFile(
-                "gamd-reweight.dat", 9, parameters_.boostType, throughStep, replayStep, diagnostics_.logger()))
+    const auto& logger = diagnostics_.logger();
+    // 重整参数表之前释放权重表。重放步仍在表中也不能证明前一条记录完整。
     {
-        retainedReweightStep_ = throughStep;
+        const auto rows = reconcileGaMDTextFile(
+                "gamd-reweight.dat", 9, parameters_.boostType, throughStep, replayStep, logger);
+        const auto    replay   = rows.lower_bound(replayStep);
+        const int64_t retained = replay == rows.begin() ? -1 : std::prev(replay)->first;
+        if (previousReweightStep_ > 0
+            && (estimatedReweightStep_ ? retained < previousReweightStep_
+                                       : rows.count(previousReweightStep_) == 0))
+        {
+            GMX_LOG(logger.warning)
+                    .asParagraph()
+                    .appendTextFormatted(
+                            "[GaMD WARNING] gamd-reweight.dat %s step %" PRId64
+                            ", but the last row before replay is %s. Check the original output "
+                            "before reweighting.\n",
+                            estimatedReweightStep_ ? "may be incomplete. A constant interval from "
+                                                     "step 0 would imply"
+                                                   : "is incomplete. The snapshot records",
+                            previousReweightStep_,
+                            retained < 0 ? "none" : std::to_string(retained).c_str());
+        }
+        previousReweightStep_ = retained;
+        lastReweightStep_     = rows.empty() ? -1 : rows.rbegin()->first;
     }
-    if (reconcileGaMDTextFile("gamd-para.dat",
-                              c_parameterColumns,
-                              parameters_.boostType,
-                              throughStep,
-                              replayStep,
-                              diagnostics_.logger()))
-    {
-        retainedParameterStep_ = throughStep;
-    }
+    const auto parameters = reconcileGaMDTextFile(
+            "gamd-para.dat", c_parameterColumns, parameters_.boostType, throughStep, replayStep, logger);
+    retainedParameterStep_ = parameters.count(replayStep) ? replayStep : -1;
 }
 
 GaMDRuntime::~GaMDRuntime()
@@ -1207,7 +1269,7 @@ void GaMDRuntime::writeReweightRecord(int64_t step, const GaMDStepResult& record
         return;
     }
 
-    if (step == retainedReweightStep_)
+    if (step == lastReweightStep_)
     {
         return;
     }
@@ -1241,6 +1303,7 @@ void GaMDRuntime::writeReweightRecord(int64_t step, const GaMDStepResult& record
         GMX_THROW(FileIOError(formatString(
                 "Failed to write or flush gamd-reweight.dat at step %" PRId64 ".", step)));
     }
+    previousReweightStep_ = std::exchange(lastReweightStep_, step);
 }
 
 } // namespace gmx
