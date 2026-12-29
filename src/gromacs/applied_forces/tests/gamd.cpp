@@ -1090,7 +1090,7 @@ TEST_F(GaMDTest, VersionOneTrainingCanOnlyResumeWithAnEmptyWindow)
     EXPECT_DOUBLE_EQ(gaMDModule_->prepareStep(5).bias.kP, 0.1);
 }
 
-TEST_F(GaMDTest, TransferRegeneratesBothRowsOnlyAfterProductionWeightIsSafe)
+TEST_F(GaMDTest, TransferRegeneratesBothRowsOnlyAfterAFiniteBias)
 {
     TestFileManager        fileManager;
     ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
@@ -1107,35 +1107,121 @@ TEST_F(GaMDTest, TransferRegeneratesBothRowsOnlyAfterProductionWeightIsSafe)
     std::ofstream("gamd-reweight.dat") << oldWeights;
     std::ofstream("gamd-para.dat") << oldParameters;
 
-    // 越界退出时，不能因为切换阶段就破坏训练记录。
+    // 能量无效而退出时，不能因为切换阶段就破坏训练记录。
     GaMDDiagnostics diagnostics;
     GaMDRuntime     runtime(diagnostics);
     runtime.prepareStep(4, false, true);
-    EXPECT_THROW_GMX(runtime.finalizeCurrentStep(4, 0, 0, nullptr), SimulationInstabilityError);
+    EXPECT_THROW_GMX(runtime.finalizeCurrentStep(4, std::numeric_limits<double>::quiet_NaN(), 0, nullptr),
+                     SimulationInstabilityError);
     EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-reweight.dat")), oldWeights);
     EXPECT_EQ(TextReader::readFileToString(std::filesystem::path("gamd-para.dat")), oldParameters);
 
-    // 新参数给出 s=0.6 和 B=1.6 kJ/mol，保留第三步，第四步只写一次。
+    // 新参数给出 s=-0.2 和 B=14.4 kJ/mol。负权重照常写出，保留第三步，第四步只写一次。
     gaMDModule_->prepareStep(4, false, true);
-    gaMDModule_->finalizeCurrentStep(4, 12, 0);
+    gaMDModule_->finalizeCurrentStep(4, -4, 0);
     EXPECT_EQ(countNumericRows("gamd-para.dat"), 1);
     EXPECT_EQ(readLastNumericColumns("gamd-para.dat").at(2), 5);
     EXPECT_EQ(countNumericRows("gamd-reweight.dat"), 2);
     const auto weights = readLastNumericColumns("gamd-reweight.dat");
-    EXPECT_DOUBLE_EQ(weights.at(4), 0.6);
-    EXPECT_NEAR(weights.at(7), 1.6 / 4.184, 1e-9);
+    EXPECT_NEAR(weights.at(4), -0.2, 1e-9);
+    EXPECT_NEAR(weights.at(7), 14.4 / 4.184, 1e-9);
 }
 
-TEST_F(GaMDTest, ProductionRejectsSubFloorWeightsBeforeWritingRecords)
+TEST_F(GaMDTest, ProductionKeepsTheQuadraticBelowTheTrainingFloor)
 {
     TestFileManager        fileManager;
     ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
                                      / TestFileManager::getTestSpecificFileNameRoot());
     writeGaMDProductionInput(c_validGaMDRestart);
-    gaMDModule_->prepareStep(50);
-    GMX_EXPECT_DEATH_IF_SUPPORTED(gaMDModule_->finalizeCurrentStep(50, -2.0, 0.0),
-                                  "0.01 safety floor");
-    EXPECT_FALSE(std::filesystem::exists("gamd-reweight.dat"));
+    // 快照给出 E=10、k=0.1 和 Vmin=0，所以原始权重是 0.1V。
+    const std::array<double, 6> energies = { 0.05, 0.0, -0.09, -5.0, -6.0, 5.0 };
+    // 只有第四个能量明显低于训练最低值；之后不再重复提醒。
+    LoggerTestHelper log;
+    log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning,
+                                 "total-potential raw force weight is below -0.01 at step 200");
+    GaMDDiagnostics diagnostics;
+    diagnostics.setLogger(log.logger());
+    GaMDRuntime runtime(diagnostics);
+    for (Index sample = 0; sample < ssize(energies); ++sample)
+    {
+        const int64_t step = 50 * (sample + 1);
+        runtime.prepareStep(step, false);
+        runtime.finalizeCurrentStep(step, energies[sample], 0.0, nullptr);
+        EXPECT_NEAR(runtime.stepResult().scaleP, 0.1 * energies[sample], 1e-15);
+    }
+    const auto rows = readNumericRows("gamd-reweight.dat");
+    ASSERT_EQ(rows.size(), energies.size());
+    for (Index sample = 0; sample < ssize(energies); ++sample)
+    {
+        const double difference = 10.0 - energies[sample];
+        EXPECT_NEAR(rows[sample].at(4), 1.0 - 0.1 * difference, 1e-9);
+        EXPECT_NEAR(rows[sample].at(7), 0.05 * difference * difference / 4.184, 1e-9);
+    }
+}
+
+TEST_F(GaMDTest, DeferredProductionSamplesUseRawWeightsAndWarnOnce)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    writeGaMDProductionInput(c_validGaMDRestart);
+    LoggerTestHelper log;
+    log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning, "is below -0.01 at step 75");
+    GaMDDiagnostics diagnostics;
+    diagnostics.setLogger(log.logger());
+    GaMDRuntime runtime(diagnostics);
+    runtime.setBufferedProductionOutputEnabled(true);
+
+    // 第 75 步不写文本记录，但它的权重仍要检查；第 100 步越界不再重复提醒。
+    const std::array<int64_t, 3>         steps    = { 50, 75, 100 };
+    const std::array<real, 3>            energies = { 0, -5, -4 };
+    std::vector<std::array<real, F_NRE>> samples(steps.size());
+    for (std::size_t sample = 0; sample < steps.size(); ++sample)
+    {
+        samples[sample].fill(0);
+        samples[sample][F_LJ] = energies[sample];
+    }
+    runtime.prepareStep(150, false);
+    runtime.finalizeCurrentStep(150, 5.0, 0.0, nullptr);
+    runtime.writeBufferedProductionOutput(steps, samples, 150, nullptr);
+
+    const auto rows = readNumericRows("gamd-reweight.dat");
+    ASSERT_EQ(rows.size(), 3U);
+    const std::array<double, 3> expectedSteps   = { 50, 100, 150 };
+    const std::array<double, 3> expectedWeights = { 0.0, -0.4, 0.5 };
+    const std::array<double, 3> expectedBoosts  = { 5.0, 9.8, 1.25 };
+    for (std::size_t row = 0; row < rows.size(); ++row)
+    {
+        EXPECT_EQ(rows[row].at(1), expectedSteps[row]);
+        EXPECT_NEAR(rows[row].at(4), expectedWeights[row], 1e-9);
+        EXPECT_NEAR(rows[row].at(7), expectedBoosts[row] / 4.184, 1e-9);
+    }
+}
+
+TEST_F(GaMDTest, TrainingAndProductionReportLowWeightsSeparately)
+{
+    TestFileManager        fileManager;
+    ScopedWorkingDirectory directory(fileManager.getOutputTempDirectory()
+                                     / TestFileManager::getTestSpecificFileNameRoot());
+    std::ofstream("gamd.in") << "igamd 1\niE 1\niEP 1\nreweight_nst 1\nsigma0P 6\n"
+                                "ntcmdprep 0\nntcmd 2\nntebprep 0\nnteb 2\nntave 2\n";
+    LoggerTestHelper log;
+    log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning,
+                                 "is below 0.01 at step 3.*held at 0.01");
+    log.expectEntryMatchingRegex(MDLogger::LogLevel::Warning,
+                                 "is below -0.01 at step 5.*without a limit");
+    GaMDDiagnostics diagnostics;
+    diagnostics.setLogger(log.logger());
+    GaMDRuntime runtime(diagnostics);
+    // 前两步得到 E=10、k=0.1。第 3 步在训练中触及下限，第 5 步在生产中低于训练最低值。
+    const std::array<double, 5> energies       = { 0.0, 10.0, 0.05, 5.0, -1.0 };
+    const std::array<double, 5> appliedWeights = { 1.0, 1.0, 0.01, 0.5, -0.1 };
+    for (Index sample = 0; sample < ssize(energies); ++sample)
+    {
+        runtime.prepareStep(sample + 1, false);
+        runtime.finalizeCurrentStep(sample + 1, energies[sample], 0.0, nullptr);
+        EXPECT_NEAR(runtime.stepResult().scaleP, appliedWeights[sample], 1e-12);
+    }
 }
 
 TEST_F(GaMDTest, RestartRejectsInvalidStageCounters)
@@ -1276,7 +1362,7 @@ TEST_F(GaMDTest, ForceOverrideSnapshotGovernsStagingAndHostResult)
     ScopedWorkingDirectory workingDirectory(directory);
     writeGaMDProductionInput(c_validGaMDRestart);
     gaMDModule_->setBufferedProductionOutputEnabled(true);
-    gmxSetenv("GMX_GAMD_FORCE_OVERRIDE_SCALEP", "0.5", 1);
+    gmxSetenv("GMX_GAMD_FORCE_OVERRIDE_SCALEP", "-0.5", 1);
     gmxSetenv("GMX_GAMD_FORCE_OVERRIDE_SCALED", "1.0", 1);
     gmxSetenv("GMX_GAMD_FORCE_OVERRIDE_BOOSTP", "4.0", 1);
     gmxSetenv("GMX_GAMD_FORCE_OVERRIDE_BOOSTD", "2.0", 1);
@@ -1288,7 +1374,7 @@ TEST_F(GaMDTest, ForceOverrideSnapshotGovernsStagingAndHostResult)
     gmxUnsetenv("GMX_GAMD_FORCE_OVERRIDE_BOOSTP");
     gmxUnsetenv("GMX_GAMD_FORCE_OVERRIDE_BOOSTD");
     gaMDModule_->finalizeCurrentStep(0, 1000.0, 200.0);
-    EXPECT_DOUBLE_EQ(gaMDModule_->stepResult().scaleP, 0.5);
+    EXPECT_DOUBLE_EQ(gaMDModule_->stepResult().scaleP, -0.5);
     EXPECT_DOUBLE_EQ(gaMDModule_->stepResult().scaleD, 1.0);
     EXPECT_DOUBLE_EQ(gaMDModule_->stepResult().totalBoost(), 6.0);
     EXPECT_DOUBLE_EQ(gaMDModule_->stepResult().potentialEnergy, 1000.0);

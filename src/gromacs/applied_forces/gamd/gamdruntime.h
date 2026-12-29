@@ -175,16 +175,16 @@ private:
     //! Closes owned outputs and throws FileIOError if closing fails.
     void closeOutputFiles();
 
-    //! Rejects non-finite bias values and logs the existing force-weight floor.
-    double validateAndClampScale(const char* label,
-                                 double      rawScale,
-                                 double      energy,
-                                 double      threshold,
-                                 double      forceConstant,
-                                 int64_t     step,
-                                 bool*       warnedAtFloor);
-    //! Evaluates the current bias and, once boosting has started, validates and clamps both weights.
-    GaMDStepResult evaluateClampedBias(int64_t step, double potentialEnergy, double dihedralEnergy);
+    //! Rejects non-finite values, reports an extreme weight once and returns the weight to apply.
+    double checkedAppliedScale(const char* label,
+                               double      rawScale,
+                               double      energy,
+                               double      threshold,
+                               double      forceConstant,
+                               int64_t     step,
+                               bool*       warned);
+    //! Evaluates the current bias and, once boosting has started, checks both weights.
+    GaMDStepResult evaluateAppliedBias(int64_t step, double potentialEnergy, double dihedralEnergy);
 
     GaMDDiagnostics&     diagnostics_;
     GaMDParameters       parameters_;
@@ -212,8 +212,8 @@ private:
     int64_t lastReweightStep_                = -1;
     int64_t previousReweightStep_            = -1;
     bool    estimatedReweightStep_           = false;
-    bool    warnedPotentialScaleFloor_       = false;
-    bool    warnedDihedralScaleFloor_        = false;
+    bool    warnedPotentialScale_            = false;
+    bool    warnedDihedralScale_             = false;
     int     debug_                           = 0;
 
     FilePtr reweightFile_;

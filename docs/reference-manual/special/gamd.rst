@@ -28,8 +28,8 @@ constant :math:`k`, the bias is
 
 The corresponding raw force weight below the threshold is
 :math:`s=1-k(E-V)` and is one above the threshold. Energies are in kJ/mol and
-:math:`k` is in inverse kJ/mol. The core returns raw weights; the calling
-CPU/CUDA boundary applies the existing safety policy.
+:math:`k` is in inverse kJ/mol. Training applies a lower limit to this weight,
+as described under `Force-weight limit`_. Production applies it unchanged.
 
 ``igamd=1`` boosts the total potential, ``igamd=2`` boosts the dihedral
 component, and ``igamd=3`` applies the following ordered dual boost:
@@ -67,11 +67,29 @@ including the inner dihedral bias before computing the total-potential bias.
 Earlier builds clipped the force alone; training samples that hit the limit
 are not equivalent across this change.
 
-Stage 5 keeps the quadratic and rejects a raw weight below 0.01. A deferred
-GPU batch records its first violation on device. In-flight graph work can
-finish before the host observes the error, but no affected frame, checkpoint
-or batch of energies is published. Revisit the training distribution rather
-than using a trajectory after the reported failure.
+Stage 5 applies the quadratic and its raw weight without a limit. The weight
+reaches zero at the trained :math:`V_{\min}` if :math:`k_0=1` in lower-bound
+mode, and for every :math:`k_0` in upper-bound mode. Values near zero are
+therefore part of a normal production, in particular for small systems.
+
+Where the weight of a single boost is negative, the biased energy lies
+:math:`s^2/(2k)` above its minimum and the force drives :math:`V` back up. In
+dual mode the same holds for :math:`V_P+B_D` and :math:`s_P`. The dihedral
+force is scaled by the product :math:`s_P s_D`, so its direction depends on
+both weights.
+
+Force, virial and recorded bias derive from the same potential for every
+weight. Negative weights therefore do not by themselves invalidate
+reweighting. Its accuracy still depends on the sampling and on the
+distribution of the bias, in particular for the second-order cumulant
+expansion.
+
+Rare small excursions are expected. Frequent negative weights show that
+training missed part of the relevant energy range and should be repeated with
+more sampling. Each ``mdrun`` run warns once for each boost if a production
+weight falls below -0.01. In the GPU-resident path the reported step can be
+later than the first such step. ``gamd-reweight.dat`` holds one record every
+``reweight_nst`` steps and can miss short excursions.
 
 Statistics and stages
 ---------------------

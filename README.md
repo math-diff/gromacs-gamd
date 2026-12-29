@@ -231,13 +231,30 @@ In stages 3 and 4, the bias follows the tangent to the quadratic at this
 limit. The weight stays at 0.01, and the reported energy has the correct
 slope. In dual mode the resulting dihedral bias feeds the outer boost.
 
-Stage 5 stops instead of accepting a clipped weight. The GPU rejects the
-uncommitted batch at the next host check, including before a trajectory
-frame or checkpoint. The diagnostic identifies the first offending step.
-Check the training distribution and parameters before restarting. Do not
-reuse samples from an older run that reported a clipped production weight.
-If the previous training encountered the floor, retrain with this version
-for a consistent energy history.
+Stage 5 applies the quadratic and its raw weight without a limit. With
+`k0 = 1`, or with an upper-bound threshold, the weight is zero at the lowest
+energy found in training. Values near zero are therefore normal, in particular
+for small systems. A lower energy gives a negative weight, which reverses the
+force it scales.
+
+The recorded boost always matches the applied force, so negative weights do
+not by themselves invalidate reweighting. Its accuracy still depends on the
+sampling and on the distribution of the boost.
+
+Each `mdrun` run warns once for each boost if a production weight falls below
+-0.01. If `gamd-reweight.dat` then shows negative weights often, repeat the
+training with more sampling.
+
+Earlier versions behave differently:
+
+- `v2.2` and the first `v2.2.1` package (commit `787472d`, replaced on
+  29 December 2026) stop at a production weight below 0.01. Download `v2.2.1`
+  again to avoid this. Their runs that did not stop remain valid.
+- Versions before v2.2 clipped the weight without adjusting the recorded
+  energy. They warned only once for each boost in a run, so a warning in
+  training can hide clipping in production. Do not reuse production samples
+  from a run that reported a clipped weight at any stage. If training reached
+  the limit, retrain for a consistent energy history.
 
 ## NPT with C-rescale
 

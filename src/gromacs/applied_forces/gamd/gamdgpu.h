@@ -175,9 +175,7 @@ public:
     //! Waits for and returns the current device bias state for comparison.
     GaMDStepResult energyDiagnostics();
     //! Read all deferred records together and clear their counters in stream order.
-    GaMDHistoryBatch takeHistory(int64_t lastStep);
-    //! Validate the batch before writing a trajectory frame without draining the histories.
-    void checkHistoryBeforeOutput(int64_t lastStep);
+    GaMDHistoryBatch takeHistory();
 
     /*! \brief Bind the update stream and allocate GaMD-owned deferred global histories. */
     void initializeUpdateHistory(int numTemperatureGroups, const DeviceStream& updateStream);

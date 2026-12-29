@@ -43,7 +43,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include <algorithm>
 #include <limits>
 
 #include "gromacs/timing/wallcycle.h"
@@ -57,6 +56,13 @@
 //! \cond internal
 namespace gmx
 {
+namespace
+{
+
+//! Production reports a weight below this value once per boost. It does not limit the weight.
+constexpr double c_productionScaleWarning = -0.01;
+
+} // namespace
 
 void GaMDRuntime::setCheckpointingThisStep(bool checkpointingThisStep)
 {
@@ -110,17 +116,20 @@ const GaMDStepPlan& GaMDRuntime::prepareStep(int64_t step, bool pressureCoupling
     stepPlan_.step            = step;
     stepPlan_.bias.boostType  = parameters_.boostType;
     const GaMDStage stage     = parameters_.stageAt(step);
-    // 从训练或快照首次进入生产时，所有启用的偏置都必须已得到有效力常数。
-    if (stage == GaMDStage::Production && stepPlan_.bias.stage != GaMDStage::Production
-        && !diagnostics_.forceOverrides().enabled)
+    if (stage == GaMDStage::Production && stepPlan_.bias.stage != GaMDStage::Production)
     {
-        if ((gaMDUsesPotentialBoost(parameters_.boostType) && potentialStatistics_.forceConstant <= 0)
-            || (gaMDUsesDihedralBoost(parameters_.boostType) && dihedralStatistics_.forceConstant <= 0))
+        // 从训练或快照首次进入生产时，所有启用的偏置都必须已得到有效力常数。
+        if (!diagnostics_.forceOverrides().enabled
+            && ((gaMDUsesPotentialBoost(parameters_.boostType) && potentialStatistics_.forceConstant <= 0)
+                || (gaMDUsesDihedralBoost(parameters_.boostType) && dihedralStatistics_.forceConstant <= 0)))
         {
             GMX_THROW(InconsistentInputError(
                     "GaMD production requires a positive trained force constant for each enabled "
                     "boost. Check the restart and the energy variation in the training windows."));
         }
+        // 训练和生产的权重提醒含义不同，训练时提醒过，生产时仍要再提醒。
+        warnedPotentialScale_ = false;
+        warnedDihedralScale_  = false;
     }
     stepPlan_.bias.stage = stage;
     // 同一步续跑要用当初求力的参数；下一步再用已经更新好的统计量。
@@ -193,13 +202,13 @@ void GaMDRuntime::warnIfRunTooShort(int64_t initStep, int64_t nsteps)
     }
 }
 
-double GaMDRuntime::validateAndClampScale(const char* label,
-                                          double      rawScale,
-                                          double      energy,
-                                          double      threshold,
-                                          double      forceConstant,
-                                          int64_t     step,
-                                          bool*       warnedAtFloor)
+double GaMDRuntime::checkedAppliedScale(const char* label,
+                                        double      rawScale,
+                                        double      energy,
+                                        double      threshold,
+                                        double      forceConstant,
+                                        int64_t     step,
+                                        bool*       warned)
 {
     if (!std::isfinite(rawScale) || !std::isfinite(energy) || !std::isfinite(threshold)
         || !std::isfinite(forceConstant))
@@ -216,41 +225,40 @@ double GaMDRuntime::validateAndClampScale(const char* label,
                              forceConstant)));
     }
 
-    // 生产阶段不允许用截断力配原二次势；诊断覆盖值不属于实际偏置。
-    if (rawScale < c_gaMDScaleFloor && stepPlan_.bias.stage == GaMDStage::Production
-        && !diagnostics_.forceOverrides().enabled)
+    // 生产阶段直接用原始权重。能量到达训练最低值时权重本来就可以是零，明显更低时才提醒。
+    const GaMDStage stage        = stepPlan_.bias.stage;
+    const bool      inProduction = stage == GaMDStage::Production;
+    const double    warningLimit = inProduction ? c_productionScaleWarning : c_gaMDScaleFloor;
+    if (rawScale < warningLimit && !*warned)
     {
-        GMX_THROW(SimulationInstabilityError(formatString(
-                "GaMD production stopped at step %" PRId64
-                ": %s raw force weight %.17g is below "
-                "the 0.01 safety floor. Check equilibration and retrain before continuing.",
-                step,
-                label,
-                rawScale)));
-    }
-    if (rawScale < c_gaMDScaleFloor && !*warnedAtFloor)
-    {
+        const char* explanation =
+                inProduction
+                        ? "The energy is below E - 1/k, where this weight is zero. Production "
+                          "applies the weight without a limit, and the recorded boost matches "
+                          "the force. If gamd-reweight.dat often shows negative weights, repeat "
+                          "the training with more sampling. Further occurrences are not reported."
+                        : "The applied weight is held at 0.01, and the boost energy follows the "
+                          "tangent at this limit.";
         GMX_LOG(diagnostics_.logger().warning)
                 .asParagraph()
                 .appendTextFormatted(
-                        "\n[GaMD WARNING] %s raw force weight reached the 0.01 safety floor "
-                        "at step %" PRId64
-                        ": raw_weight=%.17g, energy=%.17g kJ/mol, E=%.17g "
-                        "kJ/mol, k=%.17g (kJ/mol)^-1. The applied weight is clamped to "
-                        "0.01. During training the boost energy follows the tangent at this "
-                        "limit.\n\n",
+                        "\n[GaMD WARNING] %s raw force weight is below %g at step %" PRId64
+                        ": raw_weight=%.17g, energy=%.17g kJ/mol, E=%.17g kJ/mol, "
+                        "k=%.17g (kJ/mol)^-1. %s\n\n",
                         label,
+                        warningLimit,
                         step,
                         rawScale,
                         energy,
                         threshold,
-                        forceConstant);
-        *warnedAtFloor = true;
+                        forceConstant,
+                        explanation);
+        *warned = true;
     }
-    return std::max(c_gaMDScaleFloor, rawScale);
+    return gaMDAppliedScale(stage, rawScale);
 }
 
-GaMDStepResult GaMDRuntime::evaluateClampedBias(int64_t step, double potentialEnergy, double dihedralEnergy)
+GaMDStepResult GaMDRuntime::evaluateAppliedBias(int64_t step, double potentialEnergy, double dihedralEnergy)
 {
     // 重放快照时，告警必须使用求力的步首参数，而不是步末统计。
     const auto&    bias   = stepPlan_.bias;
@@ -260,7 +268,7 @@ GaMDStepResult GaMDRuntime::evaluateClampedBias(int64_t step, double potentialEn
         return result;
     }
 
-    // 双重偏置时总势能偏置作用在加上二面角偏置后的能量上，下限诊断也报告这个能量。
+    // 双重偏置时总势能偏置作用在加上二面角偏置后的能量上，权重提醒也报告这个能量。
     double totalEnergyForPotentialBoost = potentialEnergy;
     if (parameters_.boostType == 3)
     {
@@ -274,15 +282,15 @@ GaMDStepResult GaMDRuntime::evaluateClampedBias(int64_t step, double potentialEn
                 result.boostP,
                 result.boostD)));
     }
-    result.scaleP = validateAndClampScale("total-potential",
-                                          result.scaleP,
-                                          totalEnergyForPotentialBoost,
-                                          bias.thresholdP,
-                                          bias.kP,
-                                          step,
-                                          &warnedPotentialScaleFloor_);
-    result.scaleD = validateAndClampScale(
-            "dihedral", result.scaleD, dihedralEnergy, bias.thresholdD, bias.kD, step, &warnedDihedralScaleFloor_);
+    result.scaleP = checkedAppliedScale("total-potential",
+                                        result.scaleP,
+                                        totalEnergyForPotentialBoost,
+                                        bias.thresholdP,
+                                        bias.kP,
+                                        step,
+                                        &warnedPotentialScale_);
+    result.scaleD = checkedAppliedScale(
+            "dihedral", result.scaleD, dihedralEnergy, bias.thresholdD, bias.kD, step, &warnedDihedralScale_);
     return result;
 }
 
@@ -305,17 +313,15 @@ void GaMDRuntime::finalizeCurrentStep(int64_t        step,
     const GaMDForceOverrides& forceOverrides = diagnostics_.forceOverrides();
     if (forceOverrides.enabled)
     {
-        // 强制诊断直接采用配置的力权重和偏置能量，不更新统计量。
-        stepResult_.scaleP = validateAndClampScale(
-                "total-potential", forceOverrides.totalScale, totalPotentialEnergy, 0.0, 0.0, step, &warnedPotentialScaleFloor_);
-        stepResult_.scaleD = validateAndClampScale(
-                "dihedral", forceOverrides.dihedralScale, dihedralEnergy, 0.0, 0.0, step, &warnedDihedralScaleFloor_);
+        // 强制诊断直接采用配置的力权重和偏置能量，不更新统计量，也不提醒低权重。
+        stepResult_.scaleP = gaMDAppliedScale(stepPlan_.bias.stage, forceOverrides.totalScale);
+        stepResult_.scaleD = gaMDAppliedScale(stepPlan_.bias.stage, forceOverrides.dihedralScale);
         stepResult_.boostP = forceOverrides.potentialBoost;
         stepResult_.boostD = forceOverrides.dihedralBoost;
     }
     else
     {
-        stepResult_ = evaluateClampedBias(step, totalPotentialEnergy, dihedralEnergy);
+        stepResult_ = evaluateAppliedBias(step, totalPotentialEnergy, dihedralEnergy);
 
         if (gaMDUpdatesStatistics(stepPlan_.bias.stage) && step != replayStep_)
         {
@@ -422,7 +428,7 @@ void GaMDRuntime::writeBufferedProductionOutput(ArrayRef<const int64_t> deferred
         const float dihedralEnergy = gaMDDihedralEnergy(sample.data());
 
         const GaMDStepResult record =
-                evaluateClampedBias(deferredSteps[sampleIndex], potentialEnergy, dihedralEnergy);
+                evaluateAppliedBias(deferredSteps[sampleIndex], potentialEnergy, dihedralEnergy);
         writeParameterLine(deferredSteps[sampleIndex], false);
         writeReweightRecord(deferredSteps[sampleIndex], record, false);
     }

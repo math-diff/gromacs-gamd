@@ -204,15 +204,6 @@ void GaMDMDModule::finalizeCurrentStep(int64_t        step,
     {
         runtime_->finalizeCurrentStep(step, totalPotentialEnergy, dihedralEnergy, wallCycle);
     }
-    catch (const SimulationInstabilityError& error)
-    {
-        // 回传的当前步也越界时，先检查此前尚未提交的图重放，报告最早出错的步号。
-        if (gpuExecutor_ && runtime_->bufferedProductionOutputEnabled())
-        {
-            gpuExecutor_->checkHistoryBeforeOutput(step - 1);
-        }
-        processExceptionAsFatalError(error);
-    }
     GMX_CATCH_ALL_AND_EXIT_WITH_FATAL_ERROR;
 }
 

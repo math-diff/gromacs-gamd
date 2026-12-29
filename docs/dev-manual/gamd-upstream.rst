@@ -55,8 +55,11 @@ From input to force correction
 #. **Evaluate the bias.** The correction in ``mdlib/sim_util.cpp`` runs
    after the raw force and energy contributions are available.
    ``evaluateGaMDBias`` returns a ``GaMDStepResult`` with two input energies,
-   two biases and two force weights. In dual mode, the dihedral bias is
+   two biases and two raw force weights. In dual mode, the dihedral bias is
    added to the total potential before the total-potential bias is evaluated.
+   ``gaMDAppliedScale`` then gives the weight to apply, on the CPU and on
+   the GPU: training keeps it at 0.01 or above, production uses the raw
+   value.
 #. **Apply the correction once.** The unmodified total force already
    contains the dihedral force. The correction scales that total and adjusts
    the dihedral contribution by the difference required by the chain rule.
@@ -99,9 +102,8 @@ and kinetic tensors. The host retains the corresponding box for each step.
 Three conditions govern when these samples can be used:
 
 * **Output ordering.** Coordinate and velocity copies wait for the update
-  event after graph replay. A trajectory-only step checks for unsafe force
-  weights without draining the energy history. A violation rejects the
-  pending batch before affected output is written.
+  event after graph replay. A trajectory-only step does not drain the
+  energy history.
 * **History capacity.** The MD loop and the GPU executor both use
   ``GaMDGpuExecutor::sc_historyCapacity``. The host drains a full batch
   before another sample is appended, including during graph replay.

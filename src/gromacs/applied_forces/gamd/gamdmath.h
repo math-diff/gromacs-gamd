@@ -54,7 +54,7 @@ namespace gmx
 //! \addtogroup module_applied_forces
 //! \{
 
-//! Existing force-weight safety floor; applied after evaluating the bias.
+//! Smallest force weight applied during training. Production has no lower limit.
 constexpr double c_gaMDScaleFloor = 0.01;
 
 //! Whether igamd selects a total-potential boost, alone or in dual mode.
@@ -119,16 +119,32 @@ __host__ __device__
     return 0.5 * forceConstant * energyDifference * energyDifference;
 }
 
+/*! \brief Returns the force weight to apply for a raw weight.
+ *
+ * Training holds the weight at the floor, where gaMDBoostEnergy() follows the
+ * tangent. Production applies the raw weight of the quadratic, including zero
+ * and negative values. Energy and force therefore match in both cases.
+ */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+        constexpr double
+        gaMDAppliedScale(GaMDStage stage, double rawScale)
+{
+    return (stage != GaMDStage::Production && rawScale < c_gaMDScaleFloor) ? c_gaMDScaleFloor : rawScale;
+}
+
 /*! \brief Evaluate the GaMD potential and its raw force weights.
  *
  * \param[in] parameters Validated boost mode, stage, thresholds, and constants.
  * \param[in] potentialEnergy Unbiased total potential energy, in kJ/mol.
  * \param[in] dihedralEnergy Unbiased dihedral-component energy, in kJ/mol.
- * \returns Bias energies in kJ/mol and unclamped dimensionless force weights.
+ * \returns Bias energies in kJ/mol and raw dimensionless force weights.
  *
  * In dual mode the potential boost is evaluated at potentialEnergy + boostD.
  * The final force is scaleP * F + scaleP * (scaleD - 1) * F_dihedral.
- * Validation, safety-floor diagnostics, and output units belong to callers.
+ * Callers validate the result, pass the weights through gaMDAppliedScale(),
+ * and convert output units.
  */
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__

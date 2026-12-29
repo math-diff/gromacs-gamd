@@ -107,9 +107,7 @@ public:
     //! \copydoc GaMDGpuExecutor::energyDiagnostics
     GaMDStepResult energyDiagnostics();
     //! \copydoc GaMDGpuExecutor::takeHistory
-    GaMDHistoryBatch takeHistory(int64_t lastStep);
-    //! Reads the count and checks the first unsafe slot without draining the batch.
-    int checkedHistorySize(int64_t lastStep);
+    GaMDHistoryBatch takeHistory();
 
     //! \copydoc GaMDGpuExecutor::initializeUpdateHistory
     void initializeUpdateHistory(int numTemperatureGroups, const DeviceStream& updateStream);
@@ -161,7 +159,7 @@ public:
                                          real                 dihedralCorrectionScale);
 
 private:
-    std::vector<std::array<real, F_NRE>>     takeGamdEnergyHistory(int sampleCount);
+    std::vector<std::array<real, F_NRE>>     takeGamdEnergyHistory();
     std::vector<std::array<real, DIM * DIM>> takeGamdForceVirialHistory(int numSamples);
     std::vector<std::array<real, DIM * DIM>> takeUpdateConstraintVirialHistory();
     GaMDKineticEnergyHistory                 takeUpdateKineticEnergyHistory();
@@ -204,17 +202,16 @@ private:
     DeviceBuffer<float> d_gamdState_              = nullptr;
     DeviceBuffer<float> d_gamdEnergyHistory_      = nullptr;
     DeviceBuffer<float> d_gamdForceVirialHistory_ = nullptr;
-    DeviceBuffer<GaMDHistoryStatus> d_gamdHistoryStatus_      = nullptr;
+    DeviceBuffer<int>   d_gamdEnergyHistoryCount_ = nullptr;
 
     HostVector<float> h_gamdDiagnosticState_ = { {}, gmx::HostAllocationPolicy(gmx::PinningPolicy::PinnedIfSupported) };
     HostVector<float> h_gamdEnergyHistory_ = { {}, gmx::HostAllocationPolicy(gmx::PinningPolicy::PinnedIfSupported) };
     HostVector<float> h_gamdForceVirialHistory_ = { {},
                                                     gmx::HostAllocationPolicy(
                                                             gmx::PinningPolicy::PinnedIfSupported) };
-    HostVector<GaMDHistoryStatus> h_gamdHistoryStatus_      = {
-        {},
-        gmx::HostAllocationPolicy(gmx::PinningPolicy::PinnedIfSupported)
-    };
+    HostVector<int>   h_gamdEnergyHistoryCount_ = { {},
+                                                    gmx::HostAllocationPolicy(
+                                                          gmx::PinningPolicy::PinnedIfSupported) };
 
     int                          updateNumTemperatureGroups_           = 0;
     int                          updateNumAtoms_                       = 0;

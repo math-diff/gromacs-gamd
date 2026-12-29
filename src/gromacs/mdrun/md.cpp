@@ -1547,18 +1547,13 @@ void gmx::LegacySimulator::do_md()
                 stateGpu->copyForcesFromGpu(f.view().force(), AtomLocality::Local);
                 stateGpu->waitForcesReadyOnHost(AtomLocality::Local);
             }
-            // 单独输出轨迹时只读批次状态。若图中有权重越界，不得写出受影响的帧。
-            if (deferGaMDHostWork && (writeCoordinates || writeVelocities))
-            {
-                gaMDModule_->gpuExecutor()->checkHistoryBeforeOutput(step);
-            }
             // 先补齐延后的 EDR 和文本记录，再写 GaMD 快照，最后才允许 .cpt 提交。
             if (useGpuResidentGaMD && !deferGaMDHostWork)
             {
                 GaMDHistoryBatch history;
                 if (!deferredPressureBoxes.empty())
                 {
-                    history = gaMDModule_->gpuExecutor()->takeHistory(step - 1);
+                    history = gaMDModule_->gpuExecutor()->takeHistory();
                     // 写检查点前先恢复上一整步和半步。单个 PP rank 的设备归约已覆盖全部原子，
                     // 也要更新步号，否则 compute_globals 会用新半步覆盖刚恢复的值。
                     const auto& previous = history.kineticEnergy.lastStep;

@@ -156,13 +156,59 @@ TEST(GaMDMathTest, TrainingTangentMatchesClampedForcesAndFeedsTheOuterBoost)
     }
 }
 
-TEST(GaMDMathTest, EvaluatorLeavesSafetyFloorToTheCaller)
+TEST(GaMDMathTest, OnlyTrainingHoldsTheAppliedWeightAtTheFloor)
 {
-    const GaMDBiasParameters parameters{ 1, GaMDStage::Production, 10.0, 0.2, 0.0, 0.0 };
-    const GaMDStepResult     result = evaluateGaMDBias(parameters, 0.0, 0.0);
-    EXPECT_DOUBLE_EQ(result.scaleP, -1.0);
-    EXPECT_DOUBLE_EQ(result.boostP, 10.0);
     EXPECT_DOUBLE_EQ(c_gaMDScaleFloor, 0.01);
+    for (const double rawScale : { 0.005, 0.0, -0.5 })
+    {
+        EXPECT_DOUBLE_EQ(gaMDAppliedScale(GaMDStage::BoostPreparation, rawScale), c_gaMDScaleFloor);
+        EXPECT_DOUBLE_EQ(gaMDAppliedScale(GaMDStage::BoostStatistics, rawScale), c_gaMDScaleFloor);
+        EXPECT_DOUBLE_EQ(gaMDAppliedScale(GaMDStage::Production, rawScale), rawScale);
+    }
+    for (GaMDStage stage : { GaMDStage::BoostPreparation, GaMDStage::BoostStatistics, GaMDStage::Production })
+    {
+        EXPECT_DOUBLE_EQ(gaMDAppliedScale(stage, 0.02), 0.02);
+    }
+}
+
+TEST(GaMDMathTest, ProductionForceMatchesTheBoostForZeroAndNegativeWeights)
+{
+    // 内层权重是 0.1(D-12)，外层权重是 0.1(V+B_D-18)。
+    constexpr double         delta = 1e-4;
+    const GaMDBiasParameters parameters{ 3, GaMDStage::Production, 28.0, 0.1, 22.0, 0.1 };
+    struct Sample
+    {
+        double potentialEnergy;
+        double dihedralEnergy;
+        double scaleP;
+        double scaleD;
+    };
+    // 依次为：都略高于零、都为零、仅内层为负、仅外层为负、两层都为负。
+    const std::array<Sample, 5> samples = { { { 13.099875, 12.05, 0.005, 0.005 },
+                                              { 13.0, 12.0, 0.0, 0.0 },
+                                              { 12.8, 10.0, 0.2, -0.2 },
+                                              { 10.95, 13.0, -0.3, 0.1 },
+                                              { 7.8, 10.0, -0.3, -0.2 } } };
+    for (const Sample& sample : samples)
+    {
+        const auto biasedEnergy = [&parameters](double potentialEnergy, double dihedralEnergy)
+        {
+            return potentialEnergy
+                   + evaluateGaMDBias(parameters, potentialEnergy, dihedralEnergy).totalBoost();
+        };
+        const double V      = sample.potentialEnergy;
+        const double D      = sample.dihedralEnergy;
+        const auto   result = evaluateGaMDBias(parameters, V, D);
+        const double scaleP = gaMDAppliedScale(parameters.stage, result.scaleP);
+        const double scaleD = gaMDAppliedScale(parameters.stage, result.scaleD);
+        EXPECT_NEAR(scaleP, sample.scaleP, 1e-12);
+        EXPECT_NEAR(scaleD, sample.scaleD, 1e-12);
+        // 两个能量各自移动，对完整势能独立求导：总力乘 sP，二面角力再加 sP*(sD-1)。
+        EXPECT_NEAR(scaleP, (biasedEnergy(V + delta, D) - biasedEnergy(V - delta, D)) / (2 * delta), 1e-8);
+        EXPECT_NEAR(scaleP * (scaleD - 1.0),
+                    (biasedEnergy(V, D + delta) - biasedEnergy(V, D - delta)) / (2 * delta),
+                    1e-8);
+    }
 }
 
 TEST(GaMDMathTest, DihedralEnergySumsExactlyThePartitionTypes)
